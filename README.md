@@ -1,12 +1,12 @@
 # OpenJam
 
-Host a shared Spotify listening room from your own machine with a 6-digit room code—**zero user accounts, zero databases, and zero browser extensions**.
+Host a shared Spotify listening room from your own machine with a 6-digit room code.
 
 ## How It Works
 
 - **`server/`**: Local Python FastAPI + `SpotAPI` + `cloudflared` Quick Tunnel CLI. All Spotify authentication and room state stay on the Host's machine.
 - **`broker/`**: Lightweight Cloudflare Worker + KV mapping ephemeral 6-digit codes (`482 915`) to `*.trycloudflare.com` tunnel URLs with live `/api/health` verification, 2-hour TTL, and IP rate limiting.
-- **`web/`**: Static Apple Liquid Glass frontend (`jam.bkev.in`) that resolves the 6-digit code and talks directly to the Host's tunnel over HTTPS + SSE.
+- **`web/`**: `jam.bkev.in` frontend that resolves the 6-digit code and talks directly to the Host's tunnel over HTTPS + SSE.
 
 ---
 
