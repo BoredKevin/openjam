@@ -1,6 +1,7 @@
 name = "openjam-broker"
 main = "src/index.ts"
 compatibility_date = "2026-12-07"
+routes = [{ pattern = "jam.bkev.in/api/*", zone_name = "bkev.in" }]
 
 [observability]
 enabled = true
@@ -10,7 +11,8 @@ enabled = true
 
 [[kv_namespaces]]
 binding = "ROOMS_KV"
-id = "00000000000000000000000000000000"
+# Replace with the namespace ID from `wrangler kv namespace create ROOMS_KV` before deploying.
+id = "9cea9cf527d24aa3b5032072dadc7838"
 
 [[ratelimits]]
 name = "REGISTER_RATE_LIMITER"

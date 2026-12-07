@@ -89,12 +89,7 @@ function extractBearerToken(request: Request): string | null {
   return match ? match[1] : null;
 }
 
-async function checkRegisterRateLimit(env: Env, ip: string): Promise<boolean> {
-  const { success } = await env.REGISTER_RATE_LIMITER.limit({ key: `register:${ip}` });
-  if (!success) {
-    return false;
-  }
-
+async function checkRegisterKvQuota(env: Env, ip: string): Promise<boolean> {
   // Enforce the 10-minute (600s) window in KV since Workers Rate Limiting binding supports 10s/60s periods.
   const rlKey = `rl:reg:${ip}`;
   const raw = await env.ROOMS_KV.get(rlKey);
@@ -160,8 +155,10 @@ async function verifyCodeAndToken(
 
 async function handleRegister(request: Request, env: Env): Promise<Response> {
   const ip = getClientIp(request);
-  const allowed = await checkRegisterRateLimit(env, ip);
-  if (!allowed) {
+  const { success: burstAllowed } = await env.REGISTER_RATE_LIMITER.limit({
+    key: `register:${ip}`,
+  });
+  if (!burstAllowed) {
     return jsonResponse(
       { error: "Rate limit exceeded (max 5 registrations per 10 minutes)" },
       429,
@@ -181,6 +178,15 @@ async function handleRegister(request: Request, env: Env): Promise<Response> {
     return jsonResponse(
       { error: "tunnelUrl must match ^https://[a-z0-9-]+\\.trycloudflare\\.com$" },
       400
+    );
+  }
+
+  const kvQuotaAllowed = await checkRegisterKvQuota(env, ip);
+  if (!kvQuotaAllowed) {
+    return jsonResponse(
+      { error: "Rate limit exceeded (max 5 registrations per 10 minutes)" },
+      429,
+      { "Retry-After": String(REGISTER_WINDOW_SEC) }
     );
   }
 
