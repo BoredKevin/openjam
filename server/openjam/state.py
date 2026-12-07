@@ -1,0 +1,303 @@
+"""In-memory room state, permissions, queue, and vote-to-skip logic for OpenJam."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import secrets
+import time
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+Role = Literal["host", "cohost", "guest"]
+SkipMode = Literal["vote", "none", "anyone"]
+QueueStatus = Literal["pending_approval", "queued", "dispatched"]
+
+AVATAR_COLORS = (
+    "#FF3B30",
+    "#FF9500",
+    "#FFCC00",
+    "#34C759",
+    "#00C7BE",
+    "#32ADE6",
+    "#007AFF",
+    "#5856D6",
+    "#AF52DE",
+    "#FF2D55",
+)
+
+
+def _generate_pin() -> str:
+    env_pin = os.environ.get("OPENJAM_HOST_PIN", "").strip()
+    if env_pin:
+        return env_pin
+    return f"{secrets.randbelow(10000):04d}"
+
+
+@dataclass
+class Permissions:
+    allowGuestQueue: bool = True
+    requireApproval: bool = False
+    allowGuestSkip: SkipMode = "vote"
+    voteSkipRatio: float = 0.5
+    allowGuestReorder: bool = False
+    allowGuestVolume: bool = False
+    blockExplicit: bool = False
+    maxQueuedPerGuest: int = 5
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "allowGuestQueue": self.allowGuestQueue,
+            "requireApproval": self.requireApproval,
+            "allowGuestSkip": self.allowGuestSkip,
+            "voteSkipRatio": self.voteSkipRatio,
+            "allowGuestReorder": self.allowGuestReorder,
+            "allowGuestVolume": self.allowGuestVolume,
+            "blockExplicit": self.blockExplicit,
+            "maxQueuedPerGuest": self.maxQueuedPerGuest,
+        }
+
+
+@dataclass
+class Member:
+    memberId: str
+    displayName: str
+    avatarColor: str
+    role: Role = "guest"
+    isBanned: bool = False
+    lastSeenAt: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "memberId": self.memberId,
+            "displayName": self.displayName,
+            "avatarColor": self.avatarColor,
+            "role": self.role,
+            "isBanned": self.isBanned,
+            "lastSeenAt": self.lastSeenAt,
+        }
+
+
+@dataclass
+class QueueItem:
+    id: str
+    trackUri: str
+    title: str
+    artist: str
+    albumArtUrl: str
+    durationMs: int
+    isExplicit: bool
+    addedBy: str
+    status: QueueStatus = "queued"
+    skipVotes: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "trackUri": self.trackUri,
+            "title": self.title,
+            "artist": self.artist,
+            "albumArtUrl": self.albumArtUrl,
+            "durationMs": self.durationMs,
+            "isExplicit": self.isExplicit,
+            "addedBy": self.addedBy,
+            "status": self.status,
+            "skipVotes": list(self.skipVotes),
+        }
+
+
+@dataclass
+class NowPlaying:
+    trackUri: str | None = None
+    title: str | None = None
+    artist: str | None = None
+    albumArtUrl: str | None = None
+    durationMs: int = 0
+    positionMs: int = 0
+    isPlaying: bool = False
+    volumePercent: int = 100
+    skipVotes: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "trackUri": self.trackUri,
+            "title": self.title,
+            "artist": self.artist,
+            "albumArtUrl": self.albumArtUrl,
+            "durationMs": self.durationMs,
+            "positionMs": self.positionMs,
+            "isPlaying": self.isPlaying,
+            "volumePercent": self.volumePercent,
+            "skipVotes": list(self.skipVotes),
+        }
+
+
+class RoomState:
+    """Thread/async-safe in-memory state for a single OpenJam room."""
+
+    def __init__(self, room_name: str = "OpenJam Room") -> None:
+        self.roomName: str = room_name
+        self.hostPin: str = _generate_pin()
+        self._tokenSecret: bytes = secrets.token_bytes(32)
+        self.activeDeviceId: str | None = None
+        self.activeDeviceName: str | None = None
+        self.nowPlaying: NowPlaying = NowPlaying()
+        self.permissions: Permissions = Permissions()
+        self.members: dict[str, Member] = {}
+        self.queue: list[QueueItem] = []
+
+    def sign_token(self, member_id: str) -> str:
+        payload = member_id.encode("utf-8")
+        sig = hmac.new(self._tokenSecret, payload, hashlib.sha256).hexdigest()
+        return f"{member_id}.{sig}"
+
+    def verify_token(self, token: str) -> Member | None:
+        if "." not in token:
+            return None
+        member_id, presented_sig = token.rsplit(".", 1)
+        expected_sig = hmac.new(
+            self._tokenSecret, member_id.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(presented_sig, expected_sig):
+            return None
+        member = self.members.get(member_id)
+        if member and not member.isBanned:
+            member.lastSeenAt = time.time()
+            return member
+        return None
+
+    def join_guest(self, display_name: str) -> tuple[Member, str]:
+        member_id = secrets.token_urlsafe(9)
+        color = AVATAR_COLORS[secrets.randbelow(len(AVATAR_COLORS))]
+        member = Member(
+            memberId=member_id,
+            displayName=display_name.strip()[:40] or "Guest",
+            avatarColor=color,
+            role="guest",
+        )
+        self.members[member_id] = member
+        return member, self.sign_token(member_id)
+
+    def verify_host_pin(self, pin: str, member_id: str | None = None) -> tuple[Member, str] | None:
+        if not hmac.compare_digest(pin.strip(), self.hostPin):
+            return None
+        if member_id and member_id in self.members:
+            member = self.members[member_id]
+            if member.isBanned:
+                return None
+            member.role = "host"
+            member.lastSeenAt = time.time()
+        else:
+            new_id = secrets.token_urlsafe(9)
+            member = Member(
+                memberId=new_id,
+                displayName="Host",
+                avatarColor="#007AFF",
+                role="host",
+            )
+            self.members[new_id] = member
+        return member, self.sign_token(member.memberId)
+
+    def is_privileged(self, member: Member) -> bool:
+        return member.role in ("host", "cohost")
+
+    def active_member_count(self) -> int:
+        return sum(1 for m in self.members.values() if not m.isBanned)
+
+    def guest_queued_count(self, member_id: str) -> int:
+        return sum(
+            1
+            for item in self.queue
+            if item.addedBy == member_id and item.status in ("pending_approval", "queued")
+        )
+
+    def can_enqueue(self, member: Member, is_explicit: bool) -> str | None:
+        """Return an error reason if member cannot enqueue, or None if allowed."""
+        if member.isBanned:
+            return "You are banned from this room"
+        if not self.is_privileged(member):
+            if not self.permissions.allowGuestQueue:
+                return "Guest queueing is disabled"
+            if self.permissions.blockExplicit and is_explicit:
+                return "Explicit tracks are blocked in this room"
+            if self.guest_queued_count(member.memberId) >= self.permissions.maxQueuedPerGuest:
+                return f"Queue limit reached (max {self.permissions.maxQueuedPerGuest} tracks per guest)"
+        return None
+
+    def add_to_queue(
+        self,
+        member: Member,
+        *,
+        track_uri: str,
+        title: str,
+        artist: str,
+        album_art_url: str,
+        duration_ms: int,
+        is_explicit: bool,
+    ) -> QueueItem:
+        status: QueueStatus = (
+            "pending_approval"
+            if (not self.is_privileged(member) and self.permissions.requireApproval)
+            else "queued"
+        )
+        item = QueueItem(
+            id=secrets.token_urlsafe(8),
+            trackUri=track_uri,
+            title=title,
+            artist=artist,
+            albumArtUrl=album_art_url,
+            durationMs=duration_ms,
+            isExplicit=is_explicit,
+            addedBy=member.memberId,
+            status=status,
+        )
+        self.queue.append(item)
+        return item
+
+    def get_queue_item(self, item_id: str) -> QueueItem | None:
+        for item in self.queue:
+            if item.id == item_id:
+                return item
+        return None
+
+    def remove_queue_item(self, item_id: str) -> bool:
+        for idx, item in enumerate(self.queue):
+            if item.id == item_id:
+                self.queue.pop(idx)
+                return True
+        return False
+
+    def reorder_queue(self, ordered_ids: list[str]) -> bool:
+        by_id = {item.id: item for item in self.queue}
+        if set(ordered_ids) != set(by_id.keys()) or len(ordered_ids) != len(self.queue):
+            return False
+        self.queue = [by_id[item_id] for item_id in ordered_ids]
+        return True
+
+    def register_skip_vote(self, member: Member) -> tuple[bool, int, int]:
+        """Register a skip vote for the currently playing track.
+
+        Returns (should_skip, current_votes, required_votes).
+        """
+        votes = self.nowPlaying.skipVotes
+        if member.memberId not in votes:
+            votes.append(member.memberId)
+
+        if self.permissions.allowGuestSkip == "anyone" or self.is_privileged(member):
+            return True, len(votes), 1
+
+        active = max(1, self.active_member_count())
+        required = max(1, int((active * self.permissions.voteSkipRatio) + 0.9999))
+        return len(votes) >= required, len(votes), required
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "roomName": self.roomName,
+            "activeDeviceId": self.activeDeviceId,
+            "activeDeviceName": self.activeDeviceName,
+            "nowPlaying": self.nowPlaying.to_dict(),
+            "permissions": self.permissions.to_dict(),
+            "members": {mid: m.to_dict() for mid, m in self.members.items() if not m.isBanned},
+            "queue": [item.to_dict() for item in self.queue],
+        }
