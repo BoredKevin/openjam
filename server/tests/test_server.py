@@ -214,3 +214,171 @@ def test_normalize_track_and_cli_helpers() -> None:
     assert format_room_code("482915") == "482 915"
     qr = render_ascii_qr("https://jam.bkev.in/#c=482915")
     assert len(qr.splitlines()) > 10
+
+
+def test_rejects_unsigned_member_id_impersonation() -> None:
+    app, _, _ = _make_test_app()
+    client = TestClient(app)
+
+    guest = client.post("/api/join", json={"displayName": "Victim"}).json()
+    res = client.post(
+        "/api/queue",
+        json={
+            "trackUri": "spotify:track:1",
+            "title": "Spoof",
+            "artist": "Evil",
+        },
+        headers={"X-Member-Id": guest["memberId"]},
+    )
+    assert res.status_code == 401
+
+
+def test_host_pin_brute_force_lockout() -> None:
+    app, _, _ = _make_test_app(pin="2468")
+    client = TestClient(app)
+
+    for attempt in range(4):
+        res = client.post("/api/host/verify", json={"pin": f"000{attempt}"})
+        assert res.status_code == 403
+
+    # 5th failed attempt triggers 429 lockout
+    fifth = client.post("/api/host/verify", json={"pin": "9999"})
+    assert fifth.status_code == 429
+    assert "Retry-After" in fifth.headers
+
+    # Even the correct PIN is rejected while locked out
+    sixth = client.post("/api/host/verify", json={"pin": "2468"})
+    assert sixth.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_state_loop_interpolates_position_and_pops_played_track() -> None:
+    from types import SimpleNamespace
+
+    state = RoomState(room_name="Sync Jam")
+    state.roomCode = "482915"
+    now_playing_events: list[dict[str, Any]] = []
+    queue_events: list[list[dict[str, Any]]] = []
+
+    async def _on_np(payload: dict[str, Any]) -> None:
+        now_playing_events.append(payload)
+
+    async def _on_q(payload: list[dict[str, Any]]) -> None:
+        queue_events.append(payload)
+
+    svc = SpotifyService(state, on_now_playing_change=_on_np, on_queue_change=_on_q)
+    svc.player = AsyncMock()
+    svc.player.devices = []
+
+    guest, _ = state.join_guest("DJ")
+    item = state.add_to_queue(
+        guest,
+        track_uri="spotify:track:next1",
+        title="Next Song",
+        artist="Artist",
+        album_art_url="",
+        duration_ms=200000,
+        is_explicit=False,
+    )
+    item.status = "dispatched"
+
+    # snapshot exposes roomCode and updatedAt
+    snap = state.snapshot()
+    assert snap["roomCode"] == "482915"
+    assert isinstance(snap["nowPlaying"]["updatedAt"], int)
+
+    # First track starts at t=10_000ms
+    pstate_1 = SimpleNamespace(
+        track=SimpleNamespace(uri="spotify:track:cur", name="Cur", artist="A", image_url=""),
+        duration_ms=180000,
+        position=5000,
+        is_playing=True,
+    )
+    await svc._process_player_state(pstate_1, now_ms=10_000)
+    assert len(now_playing_events) == 1
+    assert now_playing_events[0]["updatedAt"] == 10_000
+
+    # Normal playback 2s later (pos=7100 vs expected 7000 -> diff 100ms < 2000ms): no broadcast!
+    pstate_2 = SimpleNamespace(
+        track=SimpleNamespace(uri="spotify:track:cur", name="Cur", artist="A", image_url=""),
+        duration_ms=180000,
+        position=7100,
+        is_playing=True,
+    )
+    await svc._process_player_state(pstate_2, now_ms=12_000)
+    assert len(now_playing_events) == 1
+
+    # User seeks forward by 20s -> triggers broadcast
+    pstate_seek = SimpleNamespace(
+        track=SimpleNamespace(uri="spotify:track:cur", name="Cur", artist="A", image_url=""),
+        duration_ms=180000,
+        position=30000,
+        is_playing=True,
+    )
+    await svc._process_player_state(pstate_seek, now_ms=14_000)
+    assert len(now_playing_events) == 2
+
+    # Queued dispatched track starts playing -> popped from state.queue & broadcasts queue_updated
+    pstate_next = SimpleNamespace(
+        track=SimpleNamespace(uri="spotify:track:next1", name="Next Song", artist="Artist", image_url=""),
+        duration_ms=200000,
+        position=0,
+        is_playing=True,
+    )
+    await svc._process_player_state(pstate_next, now_ms=16_000)
+    assert len(now_playing_events) == 3
+    assert len(queue_events) == 1
+    assert state.queue == []
+
+
+@pytest.mark.asyncio
+async def test_device_updated_demote_and_vite_cors() -> None:
+    app, state, fake_player = _make_test_app(pin="8888")
+    from types import SimpleNamespace
+
+    fake_player.devices = [
+        SimpleNamespace(id="dev1", name="Living Room Speaker", type="Speaker", volume=80, is_active=True, is_controllable=True)
+    ]
+    broadcaster = app.state.broadcaster
+    sub_queue = broadcaster.subscribe()
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Vite dev origin CORS check
+        preflight = await client.options(
+            "/api/health",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert preflight.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+        host = (await client.post("/api/host/verify", json={"pin": "8888"})).json()
+        guest = (await client.post("/api/join", json={"displayName": "Cohost"})).json()
+        host_headers = {"Authorization": f"Bearer {host['token']}"}
+
+        # Promote then demote
+        prom = await client.post(f"/api/members/{guest['memberId']}/promote", headers=host_headers)
+        assert prom.status_code == 200
+        assert state.members[guest["memberId"]].role == "cohost"
+
+        dem = await client.post(f"/api/members/{guest['memberId']}/demote", headers=host_headers)
+        assert dem.status_code == 200
+        assert state.members[guest["memberId"]].role == "guest"
+
+        # Device select broadcasts device_updated
+        dev_res = await client.post("/api/devices/dev1", headers=host_headers)
+        assert dev_res.status_code == 200
+        assert dev_res.json() == {
+            "activeDeviceId": "dev1",
+            "activeDeviceName": "Living Room Speaker",
+        }
+
+        events: list[str] = []
+        while not sub_queue.empty():
+            events.append(sub_queue.get_nowait())
+        assert any("event: device_updated" in ev and "Living Room Speaker" in ev for ev in events)
+
+    broadcaster.unsubscribe(sub_queue)
+

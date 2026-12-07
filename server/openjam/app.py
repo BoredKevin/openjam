@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from collections.abc import AsyncGenerator
 from typing import Any, Literal
 
@@ -84,6 +85,30 @@ class PermissionsPatchRequest(BaseModel):
     maxQueuedPerGuest: int | None = Field(default=None, ge=1, le=50)
 
 
+def _cors_origins() -> list[str]:
+    defaults = [
+        "https://jam.bkev.in",
+        "http://localhost:3000",
+        "http://localhost:5173",
+    ]
+    extra = os.environ.get("OPENJAM_CORS_ORIGINS", "")
+    for origin in extra.split(","):
+        cleaned = origin.strip().rstrip("/")
+        if cleaned and cleaned not in defaults:
+            defaults.append(cleaned)
+    return defaults
+
+
+def _client_ip(request: Request) -> str:
+    cf_ip = request.headers.get("CF-Connecting-IP")
+    if cf_ip:
+        return cf_ip.strip()
+    xff = request.headers.get("X-Forwarded-For")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "127.0.0.1"
+
+
 def create_app(
     state: RoomState | None = None,
     spotify: SpotifyService | None = None,
@@ -95,9 +120,25 @@ def create_app(
     async def _on_now_playing_change(now_playing: dict[str, Any]) -> None:
         await broadcaster.broadcast("now_playing", now_playing)
 
+    async def _on_queue_change(queue: list[dict[str, Any]]) -> None:
+        await broadcaster.broadcast("queue_updated", queue)
+
+    async def _on_device_change(device: dict[str, Any]) -> None:
+        await broadcaster.broadcast("device_updated", device)
+
     spotify_svc = spotify or SpotifyService(
-        room_state, on_now_playing_change=_on_now_playing_change
+        room_state,
+        on_now_playing_change=_on_now_playing_change,
+        on_queue_change=_on_queue_change,
+        on_device_change=_on_device_change,
     )
+    if spotify is not None:
+        if spotify_svc.on_now_playing_change is None:
+            spotify_svc.on_now_playing_change = _on_now_playing_change
+        if spotify_svc.on_queue_change is None:
+            spotify_svc.on_queue_change = _on_queue_change
+        if spotify_svc.on_device_change is None:
+            spotify_svc.on_device_change = _on_device_change
 
     app = FastAPI(title="OpenJam Host API", version=__version__)
     app.state.room_state = room_state
@@ -106,10 +147,7 @@ def create_app(
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "https://jam.bkev.in",
-            "http://localhost:3000",
-        ],
+        allow_origins=_cors_origins(),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -118,7 +156,6 @@ def create_app(
     def _extract_member(
         authorization: str | None = Header(default=None),
         x_session_token: str | None = Header(default=None),
-        x_member_id: str | None = Header(default=None),
     ) -> Member:
         token: str | None = None
         if authorization and authorization.lower().startswith("bearer "):
@@ -134,11 +171,6 @@ def create_app(
                     detail="Invalid or expired session token",
                 )
             return member
-
-        if x_member_id:
-            member = room_state.members.get(x_member_id.strip())
-            if member and not member.isBanned and member.role == "guest":
-                return member
 
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -208,13 +240,30 @@ def create_app(
         }
 
     @app.post("/api/host/verify")
-    async def verify_host(body: HostVerifyRequest) -> dict[str, Any]:
+    async def verify_host(body: HostVerifyRequest, request: Request) -> dict[str, Any]:
+        ip = _client_ip(request)
+        retry_after = room_state.check_pin_lockout(ip)
+        if retry_after > 0:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many failed Host PIN attempts; try again later",
+                headers={"Retry-After": str(retry_after)},
+            )
+
         result = room_state.verify_host_pin(body.pin, member_id=body.memberId)
         if result is None:
+            locked_sec = room_state.record_pin_failure(ip)
+            if locked_sec > 0:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many failed Host PIN attempts; locked out for 5 minutes",
+                    headers={"Retry-After": str(locked_sec)},
+                )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Invalid Host PIN",
             )
+        room_state.clear_pin_failures(ip)
         member, token = result
         await broadcaster.broadcast("members_updated", room_state.snapshot()["members"])
         return {
@@ -314,6 +363,7 @@ def create_app(
             room_state.nowPlaying.skipVotes.clear()
             if spotify_svc.player is not None:
                 await spotify_svc.playback_action("next")
+        room_state.nowPlaying.touch()
         await broadcaster.broadcast("now_playing", room_state.nowPlaying.to_dict())
         return {"skipped": should_skip, "votes": votes, "required": required}
 
@@ -353,6 +403,7 @@ def create_app(
             elif action == "volume" and value is not None:
                 room_state.nowPlaying.volumePercent = max(0, min(100, int(value)))
 
+        room_state.nowPlaying.touch()
         await broadcaster.broadcast("now_playing", room_state.nowPlaying.to_dict())
         return {"ok": True, "nowPlaying": room_state.nowPlaying.to_dict()}
 
@@ -375,11 +426,12 @@ def create_app(
                 detail="Spotify Connect player is not connected",
             )
         await spotify_svc.select_device(device_id)
-        await broadcaster.broadcast("now_playing", room_state.nowPlaying.to_dict())
-        return {
+        device_payload = {
             "activeDeviceId": room_state.activeDeviceId,
             "activeDeviceName": room_state.activeDeviceName,
         }
+        await broadcaster.broadcast("device_updated", device_payload)
+        return device_payload
 
     @app.patch("/api/permissions")
     async def patch_permissions(
@@ -396,7 +448,7 @@ def create_app(
     @app.post("/api/members/{member_id}/{action}")
     async def manage_member(
         member_id: str,
-        action: Literal["promote", "kick", "ban"],
+        action: Literal["promote", "demote", "kick", "ban"],
         actor: Member = Depends(_require_privileged),
     ) -> dict[str, Any]:
         target = room_state.members.get(member_id)
@@ -407,13 +459,13 @@ def create_app(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Cannot modify the room host",
             )
-        if action == "promote":
+        if action in ("promote", "demote"):
             if actor.role != "host":
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Only the host can promote members to co-host",
+                    detail="Only the host can promote or demote members",
                 )
-            target.role = "cohost"
+            target.role = "cohost" if action == "promote" else "guest"
         elif action == "kick":
             room_state.members.pop(member_id, None)
         elif action == "ban":

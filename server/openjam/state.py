@@ -118,6 +118,10 @@ class NowPlaying:
     isPlaying: bool = False
     volumePercent: int = 100
     skipVotes: list[str] = field(default_factory=list)
+    updatedAt: int = field(default_factory=lambda: int(time.time() * 1000))
+
+    def touch(self) -> None:
+        self.updatedAt = int(time.time() * 1000)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -130,7 +134,12 @@ class NowPlaying:
             "isPlaying": self.isPlaying,
             "volumePercent": self.volumePercent,
             "skipVotes": list(self.skipVotes),
+            "updatedAt": self.updatedAt,
         }
+
+
+PIN_MAX_ATTEMPTS = 5
+PIN_LOCKOUT_SEC = 300
 
 
 class RoomState:
@@ -138,6 +147,7 @@ class RoomState:
 
     def __init__(self, room_name: str = "OpenJam Room") -> None:
         self.roomName: str = room_name
+        self.roomCode: str | None = None
         self.hostPin: str = _generate_pin()
         self._tokenSecret: bytes = secrets.token_bytes(32)
         self.activeDeviceId: str | None = None
@@ -146,6 +156,7 @@ class RoomState:
         self.permissions: Permissions = Permissions()
         self.members: dict[str, Member] = {}
         self.queue: list[QueueItem] = []
+        self._pinFailures: dict[str, tuple[int, float]] = {}
 
     def sign_token(self, member_id: str) -> str:
         payload = member_id.encode("utf-8")
@@ -178,6 +189,46 @@ class RoomState:
         )
         self.members[member_id] = member
         return member, self.sign_token(member_id)
+
+    def check_pin_lockout(self, client_ip: str) -> int:
+        """Return remaining lockout seconds for client_ip, or 0 if not locked out."""
+        entry = self._pinFailures.get(client_ip)
+        if entry is None:
+            return 0
+        count, window_start = entry
+        elapsed = time.time() - window_start
+        if elapsed >= PIN_LOCKOUT_SEC:
+            self._pinFailures.pop(client_ip, None)
+            return 0
+        if count >= PIN_MAX_ATTEMPTS:
+            return max(1, int(PIN_LOCKOUT_SEC - elapsed))
+        return 0
+
+    def record_pin_failure(self, client_ip: str) -> int:
+        """Record a failed PIN guess; returns remaining lockout seconds if now locked."""
+        now = time.time()
+        entry = self._pinFailures.get(client_ip)
+        if entry is None or (now - entry[1]) >= PIN_LOCKOUT_SEC:
+            self._pinFailures[client_ip] = (1, now)
+            return 0
+        count = entry[0] + 1
+        self._pinFailures[client_ip] = (count, entry[1] if count < PIN_MAX_ATTEMPTS else now)
+        if count >= PIN_MAX_ATTEMPTS:
+            return PIN_LOCKOUT_SEC
+        return 0
+
+    def clear_pin_failures(self, client_ip: str) -> None:
+        self._pinFailures.pop(client_ip, None)
+
+    def mark_track_started(self, track_uri: str | None) -> bool:
+        """Pop the first matching dispatched item when playback moves to track_uri."""
+        if not track_uri:
+            return False
+        for idx, item in enumerate(self.queue):
+            if item.status == "dispatched" and item.trackUri == track_uri:
+                self.queue.pop(idx)
+                return True
+        return False
 
     def verify_host_pin(self, pin: str, member_id: str | None = None) -> tuple[Member, str] | None:
         if not hmac.compare_digest(pin.strip(), self.hostPin):
@@ -294,6 +345,7 @@ class RoomState:
     def snapshot(self) -> dict[str, Any]:
         return {
             "roomName": self.roomName,
+            "roomCode": self.roomCode,
             "activeDeviceId": self.activeDeviceId,
             "activeDeviceName": self.activeDeviceName,
             "nowPlaying": self.nowPlaying.to_dict(),

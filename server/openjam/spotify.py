@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -80,9 +81,13 @@ class SpotifyService:
         self,
         state: RoomState,
         on_now_playing_change: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_queue_change: Callable[[list[dict[str, Any]]], Awaitable[None]] | None = None,
+        on_device_change: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self.state = state
         self.on_now_playing_change = on_now_playing_change
+        self.on_queue_change = on_queue_change
+        self.on_device_change = on_device_change
         self.client: AsyncClient | None = None
         self.player: Player | None = None
         self._poll_task: asyncio.Task[None] | None = None
@@ -156,18 +161,25 @@ class SpotifyService:
         tracks = getattr(results, "tracks", None) or []
         return [normalize_track(t) for t in tracks[:limit]]
 
-    def _sync_devices_from_player(self) -> None:
+    def _sync_devices_from_player(self) -> bool:
         if self.player is None:
-            return
+            return False
         devices = getattr(self.player, "devices", None) or []
         for dev in devices:
             if getattr(dev, "is_active", False):
-                self.state.activeDeviceId = getattr(dev, "id", None)
-                self.state.activeDeviceName = getattr(dev, "name", None)
+                new_id = getattr(dev, "id", None)
+                new_name = getattr(dev, "name", None)
+                changed = (
+                    new_id != self.state.activeDeviceId
+                    or new_name != self.state.activeDeviceName
+                )
+                self.state.activeDeviceId = new_id
+                self.state.activeDeviceName = new_name
                 vol = getattr(dev, "volume", None)
                 if vol is not None:
                     self.state.nowPlaying.volumePercent = int(vol)
-                break
+                return changed
+        return False
 
     def list_devices(self) -> list[dict[str, Any]]:
         if self.player is None:
@@ -221,8 +233,63 @@ class SpotifyService:
             clamped = max(0, min(100, int(value)))
             await self.player.volume(clamped)
             self.state.nowPlaying.volumePercent = clamped
+            self.state.nowPlaying.touch()
         else:
             raise ValueError(f"Unsupported playback action: {action}")
+
+    async def _process_player_state(self, pstate: Any, *, now_ms: int | None = None) -> None:
+        """Compare polled player state against expected interpolated state and broadcast diffs."""
+        track = getattr(pstate, "track", None)
+        track_uri = getattr(track, "uri", None) if track else None
+        title = getattr(track, "name", None) if track else None
+        artist = getattr(track, "artist", None) if track else None
+        image_url = getattr(track, "image_url", None) if track else None
+        duration_ms = int(getattr(pstate, "duration_ms", 0) or 0)
+        position_ms = int(getattr(pstate, "position", 0) or 0)
+        is_playing = bool(getattr(pstate, "is_playing", False))
+
+        np = self.state.nowPlaying
+        current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+        elapsed_ms = max(0, current_ms - np.updatedAt) if np.isPlaying else 0
+        expected_pos = np.positionMs + elapsed_ms
+
+        track_changed = np.trackUri != track_uri
+        changed = (
+            track_changed
+            or np.isPlaying != is_playing
+            or np.durationMs != duration_ms
+            or abs(expected_pos - position_ms) >= 2000
+        )
+
+        queue_changed = False
+        if track_changed:
+            np.skipVotes.clear()
+            queue_changed = self.state.mark_track_started(track_uri)
+
+        np.trackUri = track_uri
+        np.title = title
+        np.artist = artist
+        np.albumArtUrl = image_url
+        np.durationMs = duration_ms
+        np.positionMs = position_ms
+        np.isPlaying = is_playing
+        np.updatedAt = current_ms
+
+        device_changed = self._sync_devices_from_player()
+
+        if queue_changed and self.on_queue_change is not None:
+            await self.on_queue_change([i.to_dict() for i in self.state.queue])
+
+        if device_changed and self.on_device_change is not None:
+            await self.on_device_change(
+                {
+                    "activeDeviceId": self.state.activeDeviceId,
+                    "activeDeviceName": self.state.activeDeviceName,
+                }
+            )
+
+        if changed and self.on_now_playing_change is not None:
+            await self.on_now_playing_change(np.to_dict())
 
     async def _state_loop(self) -> None:
         """Poll SpotAPI Connect player state every 2 seconds and broadcast diffs."""
@@ -236,38 +303,7 @@ class SpotifyService:
                     pstate = getattr(self.player, "state", None)
                 if pstate is None:
                     continue
-
-                track = getattr(pstate, "track", None)
-                track_uri = getattr(track, "uri", None) if track else None
-                title = getattr(track, "name", None) if track else None
-                artist = getattr(track, "artist", None) if track else None
-                image_url = getattr(track, "image_url", None) if track else None
-                duration_ms = int(getattr(pstate, "duration_ms", 0) or 0)
-                position_ms = int(getattr(pstate, "position", 0) or 0)
-                is_playing = bool(getattr(pstate, "is_playing", False))
-
-                np = self.state.nowPlaying
-                changed = (
-                    np.trackUri != track_uri
-                    or np.isPlaying != is_playing
-                    or abs(np.positionMs - position_ms) >= 1500
-                )
-
-                if np.trackUri != track_uri:
-                    np.skipVotes.clear()
-
-                np.trackUri = track_uri
-                np.title = title
-                np.artist = artist
-                np.albumArtUrl = image_url
-                np.durationMs = duration_ms
-                np.positionMs = position_ms
-                np.isPlaying = is_playing
-
-                self._sync_devices_from_player()
-
-                if changed and self.on_now_playing_change is not None:
-                    await self.on_now_playing_change(np.to_dict())
+                await self._process_player_state(pstate)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

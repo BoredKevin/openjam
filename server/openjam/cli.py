@@ -95,6 +95,7 @@ async def _run_start(
         else:
             tunnel_mgr = TunnelManager(port=port, broker_url=broker_url)
             reg = await tunnel_mgr.start()
+            state.roomCode = reg.code
             join_url = f"https://jam.bkev.in/#c={reg.code}"
             print("\n=== OpenJam Host Ready ===")
             print(f"Room Code : {format_room_code(reg.code)}")
