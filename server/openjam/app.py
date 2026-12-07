@@ -9,12 +9,12 @@ import os
 from collections.abc import AsyncGenerator
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import __version__
+from . import __api_version__, __version__
 from .spotify import SpotifyService
 from .state import Member, RoomState, SkipMode
 
@@ -195,11 +195,13 @@ def create_app(
             logger.warning("Failed to dispatch track %s to Spotify: %s", track_uri, exc)
             return False
 
-    @app.get("/api/health")
+    @app.get("/api/v1/health")
     async def health() -> dict[str, str]:
-        return {"app": "openjam", "version": __version__}
+        return {"app": "openjam", "version": __version__, "apiVersion": __api_version__}
 
-    @app.get("/api/events")
+    v1 = APIRouter(prefix="/api/v1")
+
+    @v1.get("/events")
     async def events(request: Request) -> StreamingResponse:
         q = broadcaster.subscribe()
 
@@ -228,7 +230,7 @@ def create_app(
             },
         )
 
-    @app.post("/api/join")
+    @v1.post("/join")
     async def join_room(body: JoinRequest) -> dict[str, Any]:
         member, token = room_state.join_guest(body.displayName)
         await broadcaster.broadcast("members_updated", room_state.snapshot()["members"])
@@ -239,7 +241,7 @@ def create_app(
             "token": token,
         }
 
-    @app.post("/api/host/verify")
+    @v1.post("/host/verify")
     async def verify_host(body: HostVerifyRequest, request: Request) -> dict[str, Any]:
         ip = _client_ip(request)
         retry_after = room_state.check_pin_lockout(ip)
@@ -272,12 +274,12 @@ def create_app(
             "token": token,
         }
 
-    @app.get("/api/search")
+    @v1.get("/search")
     async def search_tracks(q: str = Query(min_length=1, max_length=200)) -> dict[str, Any]:
         tracks = await spotify_svc.search(q, limit=15)
         return {"tracks": tracks}
 
-    @app.post("/api/queue")
+    @v1.post("/queue")
     async def add_queue_item(
         body: QueueAddRequest,
         member: Member = Depends(_extract_member),
@@ -302,7 +304,7 @@ def create_app(
         await broadcaster.broadcast("queue_updated", [i.to_dict() for i in room_state.queue])
         return {"item": item.to_dict()}
 
-    @app.post("/api/queue/{item_id}/approve")
+    @v1.post("/queue/{item_id}/approve")
     async def approve_queue_item(
         item_id: str,
         _member: Member = Depends(_require_privileged),
@@ -316,7 +318,7 @@ def create_app(
         await broadcaster.broadcast("queue_updated", [i.to_dict() for i in room_state.queue])
         return {"item": item.to_dict()}
 
-    @app.delete("/api/queue/{item_id}")
+    @v1.delete("/queue/{item_id}")
     async def delete_queue_item(
         item_id: str,
         member: Member = Depends(_extract_member),
@@ -333,7 +335,7 @@ def create_app(
         await broadcaster.broadcast("queue_updated", [i.to_dict() for i in room_state.queue])
         return {"ok": True}
 
-    @app.patch("/api/queue/reorder")
+    @v1.patch("/queue/reorder")
     async def reorder_queue(
         body: QueueReorderRequest,
         member: Member = Depends(_extract_member),
@@ -351,7 +353,7 @@ def create_app(
         await broadcaster.broadcast("queue_updated", [i.to_dict() for i in room_state.queue])
         return {"queue": [i.to_dict() for i in room_state.queue]}
 
-    @app.post("/api/playback/vote-skip")
+    @v1.post("/playback/vote-skip")
     async def vote_skip(member: Member = Depends(_extract_member)) -> dict[str, Any]:
         if not room_state.is_privileged(member) and room_state.permissions.allowGuestSkip == "none":
             raise HTTPException(
@@ -367,7 +369,7 @@ def create_app(
         await broadcaster.broadcast("now_playing", room_state.nowPlaying.to_dict())
         return {"skipped": should_skip, "votes": votes, "required": required}
 
-    @app.post("/api/playback/{action}")
+    @v1.post("/playback/{action}")
     async def playback_control(
         action: Literal["play", "pause", "next", "prev", "seek", "volume"],
         body: PlaybackActionRequest | None = None,
@@ -407,7 +409,7 @@ def create_app(
         await broadcaster.broadcast("now_playing", room_state.nowPlaying.to_dict())
         return {"ok": True, "nowPlaying": room_state.nowPlaying.to_dict()}
 
-    @app.get("/api/devices")
+    @v1.get("/devices")
     async def get_devices() -> dict[str, Any]:
         return {
             "activeDeviceId": room_state.activeDeviceId,
@@ -415,7 +417,7 @@ def create_app(
             "devices": spotify_svc.list_devices(),
         }
 
-    @app.post("/api/devices/{device_id}")
+    @v1.post("/devices/{device_id}")
     async def select_device(
         device_id: str,
         _member: Member = Depends(_require_privileged),
@@ -433,7 +435,7 @@ def create_app(
         await broadcaster.broadcast("device_updated", device_payload)
         return device_payload
 
-    @app.patch("/api/permissions")
+    @v1.patch("/permissions")
     async def patch_permissions(
         body: PermissionsPatchRequest,
         _member: Member = Depends(_require_privileged),
@@ -445,7 +447,7 @@ def create_app(
         await broadcaster.broadcast("permissions_updated", perms)
         return {"permissions": perms}
 
-    @app.post("/api/members/{member_id}/{action}")
+    @v1.post("/members/{member_id}/{action}")
     async def manage_member(
         member_id: str,
         action: Literal["promote", "demote", "kick", "ban"],
@@ -475,4 +477,5 @@ def create_app(
         await broadcaster.broadcast("members_updated", members_snapshot)
         return {"ok": True, "members": members_snapshot}
 
+    app.include_router(v1)
     return app
