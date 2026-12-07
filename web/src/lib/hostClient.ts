@@ -1,0 +1,330 @@
+import type {
+  ConnectionStatus,
+  Device,
+  DevicePayload,
+  Member,
+  NowPlaying,
+  Permissions,
+  QueueItem,
+  Role,
+  RoomSnapshot,
+  StoredSession,
+  TrackResult,
+} from "../types/openjam";
+
+const SESSION_KEY = "openjam_session_v1";
+const TUNNEL_URL_REGEX = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/;
+const LOCAL_URL_REGEX = /^http:\/\/(127\.0\.0\.1|localhost):\d+$/;
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export function getBrokerBaseUrl(): string {
+  const envBroker = (import.meta.env.VITE_BROKER_URL as string | undefined)?.trim();
+  if (envBroker) return envBroker.replace(/\/$/, "");
+  return window.location.origin;
+}
+
+export function formatRoomCode(code: string): string {
+  const digits = code.replace(/\D/g, "").slice(0, 6);
+  if (digits.length <= 3) return digits;
+  return `${digits.slice(0, 3)} ${digits.slice(3)}`;
+}
+
+export function parseHashDeepLink(): {
+  code?: string;
+  tunnelUrl?: string;
+} {
+  const rawHash = window.location.hash.replace(/^#/, "");
+  if (!rawHash) return {};
+  const params = new URLSearchParams(rawHash);
+  const code = params.get("c")?.replace(/\D/g, "");
+  if (code && code.length === 6) {
+    return { code };
+  }
+  const slug = params.get("h")?.trim().toLowerCase();
+  if (slug && /^[a-z0-9-]+$/.test(slug)) {
+    return { tunnelUrl: `https://${slug}.trycloudflare.com` };
+  }
+  const localPort = params.get("local")?.trim();
+  if (localPort && /^\d{2,5}$/.test(localPort)) {
+    return { tunnelUrl: `http://127.0.0.1:${localPort}` };
+  }
+  return {};
+}
+
+export async function resolveRoomCode(code: string): Promise<string> {
+  const cleaned = code.replace(/\D/g, "");
+  if (cleaned.length !== 6) {
+    throw new ApiError("Invalid code", 400);
+  }
+  const broker = getBrokerBaseUrl();
+  const res = await fetch(`${broker}/api/resolve/${cleaned}`, {
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) {
+    let msg = "Room not found";
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) msg = data.error;
+    } catch {
+      // ignore
+    }
+    throw new ApiError(msg, res.status);
+  }
+  const data = (await res.json()) as { tunnelUrl?: string };
+  if (!data.tunnelUrl || (!TUNNEL_URL_REGEX.test(data.tunnelUrl) && !LOCAL_URL_REGEX.test(data.tunnelUrl))) {
+    throw new ApiError("Invalid host endpoint", 502);
+  }
+  return data.tunnelUrl;
+}
+
+export function loadStoredSession(): StoredSession | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as StoredSession;
+  } catch {
+    return null;
+  }
+}
+
+export function saveStoredSession(session: StoredSession): void {
+  try {
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // ignore
+  }
+}
+
+export function clearStoredSession(): void {
+  try {
+    sessionStorage.removeItem(SESSION_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export interface SSEHandlers {
+  onSnapshot: (snapshot: RoomSnapshot) => void;
+  onNowPlaying: (np: NowPlaying) => void;
+  onQueueUpdated: (queue: QueueItem[]) => void;
+  onPermissionsUpdated: (perms: Permissions) => void;
+  onMembersUpdated: (members: Record<string, Member>) => void;
+  onDeviceUpdated: (device: DevicePayload) => void;
+  onStatusChange: (status: ConnectionStatus) => void;
+}
+
+export class HostClient {
+  readonly tunnelUrl: string;
+  private token: string | null;
+
+  constructor(tunnelUrl: string, token: string | null = null) {
+    this.tunnelUrl = tunnelUrl.replace(/\/$/, "");
+    this.token = token;
+  }
+
+  setToken(token: string | null): void {
+    this.token = token;
+  }
+
+  private async request<T>(
+    path: string,
+    options: RequestInit = {},
+    authenticated = true
+  ): Promise<T> {
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...(options.headers as Record<string, string> | undefined),
+    };
+    if (authenticated && this.token) {
+      headers.Authorization = `Bearer ${this.token}`;
+    }
+
+    const res = await fetch(`${this.tunnelUrl}${path}`, {
+      ...options,
+      headers,
+    });
+
+    if (!res.ok) {
+      let detail = `Request failed (${res.status})`;
+      try {
+        const body = (await res.json()) as { detail?: string; error?: string };
+        detail = body.detail || body.error || detail;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(detail, res.status);
+    }
+
+    return (await res.json()) as T;
+  }
+
+  async join(displayName: string): Promise<{
+    memberId: string;
+    role: Role;
+    avatarColor: string;
+    token: string;
+  }> {
+    return this.request(
+      "/api/join",
+      { method: "POST", body: JSON.stringify({ displayName }) },
+      false
+    );
+  }
+
+  async verifyHostPin(
+    pin: string,
+    memberId?: string
+  ): Promise<{ memberId: string; role: Role; token: string }> {
+    return this.request(
+      "/api/host/verify",
+      { method: "POST", body: JSON.stringify({ pin, memberId }) },
+      false
+    );
+  }
+
+  async search(query: string): Promise<TrackResult[]> {
+    const encoded = encodeURIComponent(query);
+    const data = await this.request<{ tracks: TrackResult[] }>(
+      `/api/search?q=${encoded}`,
+      { method: "GET" },
+      false
+    );
+    return data.tracks;
+  }
+
+  async addToQueue(track: TrackResult): Promise<{ item: QueueItem }> {
+    return this.request("/api/queue", {
+      method: "POST",
+      body: JSON.stringify(track),
+    });
+  }
+
+  async approveQueueItem(itemId: string): Promise<{ item: QueueItem }> {
+    return this.request(`/api/queue/${encodeURIComponent(itemId)}/approve`, {
+      method: "POST",
+    });
+  }
+
+  async removeQueueItem(itemId: string): Promise<{ ok: boolean }> {
+    return this.request(`/api/queue/${encodeURIComponent(itemId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async reorderQueue(orderedIds: string[]): Promise<{ queue: QueueItem[] }> {
+    return this.request("/api/queue/reorder", {
+      method: "PATCH",
+      body: JSON.stringify({ orderedIds }),
+    });
+  }
+
+  async voteSkip(): Promise<{ skipped: boolean; votes: number; required: number }> {
+    return this.request("/api/playback/vote-skip", { method: "POST" });
+  }
+
+  async playbackAction(
+    action: "play" | "pause" | "next" | "prev" | "seek" | "volume",
+    payload?: { positionMs?: number; volumePercent?: number }
+  ): Promise<{ ok: boolean; nowPlaying: NowPlaying }> {
+    return this.request(`/api/playback/${action}`, {
+      method: "POST",
+      body: payload ? JSON.stringify(payload) : undefined,
+    });
+  }
+
+  async getDevices(): Promise<{
+    activeDeviceId: string | null;
+    activeDeviceName: string | null;
+    devices: Device[];
+  }> {
+    return this.request("/api/devices", { method: "GET" }, false);
+  }
+
+  async selectDevice(deviceId: string): Promise<DevicePayload> {
+    return this.request(`/api/devices/${encodeURIComponent(deviceId)}`, {
+      method: "POST",
+    });
+  }
+
+  async updatePermissions(
+    patch: Partial<Permissions>
+  ): Promise<{ permissions: Permissions }> {
+    return this.request("/api/permissions", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async manageMember(
+    memberId: string,
+    action: "promote" | "demote" | "kick" | "ban"
+  ): Promise<{ ok: boolean; members: Record<string, Member> }> {
+    return this.request(`/api/members/${encodeURIComponent(memberId)}/${action}`, {
+      method: "POST",
+    });
+  }
+
+  subscribe(handlers: SSEHandlers): () => void {
+    let closed = false;
+    let source: EventSource | null = null;
+    let retryMs = 1000;
+    let retryTimer: number | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      handlers.onStatusChange(retryMs > 1000 ? "reconnecting" : "connecting");
+      source = new EventSource(`${this.tunnelUrl}/api/events`);
+
+      source.onopen = () => {
+        retryMs = 1000;
+        handlers.onStatusChange("connected");
+      };
+
+      const bindJson = <T,>(eventName: string, cb: (data: T) => void) => {
+        source?.addEventListener(eventName, (evt: MessageEvent<string>) => {
+          try {
+            cb(JSON.parse(evt.data) as T);
+          } catch {
+            // ignore malformed event frames
+          }
+        });
+      };
+
+      bindJson<RoomSnapshot>("snapshot", handlers.onSnapshot);
+      bindJson<NowPlaying>("now_playing", handlers.onNowPlaying);
+      bindJson<QueueItem[]>("queue_updated", handlers.onQueueUpdated);
+      bindJson<Permissions>("permissions_updated", handlers.onPermissionsUpdated);
+      bindJson<Record<string, Member>>("members_updated", handlers.onMembersUpdated);
+      bindJson<DevicePayload>("device_updated", handlers.onDeviceUpdated);
+
+      source.onerror = () => {
+        source?.close();
+        source = null;
+        if (closed) return;
+        handlers.onStatusChange(retryMs >= 8000 ? "offline" : "reconnecting");
+        retryTimer = window.setTimeout(() => {
+          retryMs = Math.min(15000, retryMs * 1.8);
+          connect();
+        }, retryMs);
+      };
+    };
+
+    connect();
+
+    return () => {
+      closed = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+      }
+      source?.close();
+    };
+  }
+}
