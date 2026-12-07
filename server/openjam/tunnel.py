@@ -7,6 +7,17 @@ import contextlib
 import logging
 import re
 from dataclasses import dataclass
+import os, shutil, sys
+from pathlib import Path
+
+def _cloudflared_bin() -> str:
+    name = "cloudflared.exe" if os.name == "nt" else "cloudflared"
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / name
+        if bundled.exists():
+            return str(bundled)
+    return shutil.which(name) or name
 
 import httpx
 
