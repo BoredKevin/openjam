@@ -37,10 +37,11 @@ jobs:
         working-directory: server
         run: |
           pyinstaller --onefile --name openjam-windows-amd64 `
-            --add-binary "cloudflared.exe;." `
-            --collect-all spotapi `
-            --collect-all uvicorn `
-            entrypoint.py
+          --add-binary "cloudflared.exe;." `
+          --collect-all spotapi `
+          --collect-all uvicorn `
+          --collect-submodules keyring `
+          entrypoint.py
 
       - name: Upload Release Asset
         if: startsWith(github.ref, 'refs/tags/')
