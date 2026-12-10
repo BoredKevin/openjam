@@ -205,6 +205,8 @@ def create_app(
 
         async def event_stream() -> AsyncGenerator[str, None]:
             try:
+                # Pad initial frame so Cloudflare/reverse proxies flush the SSE stream immediately.
+                yield f": {' ' * 2048}\n\n"
                 initial = f"event: snapshot\ndata: {json.dumps(room_state.snapshot())}\n\n"
                 yield initial
                 while True:
@@ -222,7 +224,7 @@ def create_app(
             event_stream(),
             media_type="text/event-stream",
             headers={
-                "Cache-Control": "no-cache",
+                "Cache-Control": "no-cache, no-transform",
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
             },
