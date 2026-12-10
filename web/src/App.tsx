@@ -108,6 +108,17 @@ export function App() {
 
     const client = new HostClient(session.tunnelUrl, session.token);
     clientRef.current = client;
+    let cancelled = false;
+
+    void client
+      .getSnapshot()
+      .then((snap) => {
+        if (cancelled) return;
+        setSnapshot((prev) => prev ?? snap);
+      })
+      .catch(() => {
+        // WebSocket / SSE subscription will retry and deliver snapshot
+      });
 
     const unsubscribe = client.subscribe({
       onStatusChange: setConnStatus,
@@ -148,6 +159,7 @@ export function App() {
     });
 
     return () => {
+      cancelled = true;
       unsubscribe();
     };
   }, [session?.tunnelUrl, session?.token, session?.memberId]);
@@ -165,7 +177,8 @@ export function App() {
       tunnelUrl = await resolveRoomCode(clean);
     } catch (err) {
       if (err instanceof ApiError) {
-        if (err.status === 429) setJoinError(t("errRateLimited"));
+        if (err.status === 404) setJoinError(t("errRoomNotFound"));
+        else if (err.status === 429) setJoinError(t("errRateLimited"));
         else setJoinError(t("errConnectionFailed"));
       } else {
         setJoinError(t("errConnectionFailed"));
@@ -189,8 +202,7 @@ export function App() {
       window.history.replaceState(null, "", `/#c=${clean}`);
     } catch (err) {
       if (err instanceof ApiError) {
-        if (err.status === 404) setJoinError(t("errRoomNotFound"));
-        else if (err.status === 429) setJoinError(t("errRateLimited"));
+        if (err.status === 429) setJoinError(t("errRateLimited"));
         else setJoinError(t("errConnectionFailed"));
       } else {
         setJoinError(t("errConnectionFailed"));

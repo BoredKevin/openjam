@@ -167,6 +167,14 @@ export class HostClient {
     return (await res.json()) as T;
   }
 
+  async getSnapshot(): Promise<RoomSnapshot> {
+    return this.request<RoomSnapshot>(
+      "/api/snapshot",
+      { method: "GET", cache: "no-store" },
+      false
+    );
+  }
+
   async join(displayName: string): Promise<{
     memberId: string;
     role: Role;
@@ -275,11 +283,48 @@ export class HostClient {
 
   subscribe(handlers: SSEHandlers): () => void {
     let closed = false;
+    let ws: WebSocket | null = null;
     let source: EventSource | null = null;
     let retryMs = 1000;
     let retryTimer: number | null = null;
+    let wsFailures = 0;
 
-    const connect = () => {
+    const dispatchEvent = (eventName: string, data: unknown) => {
+      switch (eventName) {
+        case "snapshot":
+          handlers.onSnapshot(data as RoomSnapshot);
+          break;
+        case "now_playing":
+          handlers.onNowPlaying(data as NowPlaying);
+          break;
+        case "queue_updated":
+          handlers.onQueueUpdated(data as QueueItem[]);
+          break;
+        case "permissions_updated":
+          handlers.onPermissionsUpdated(data as Permissions);
+          break;
+        case "members_updated":
+          handlers.onMembersUpdated(data as Record<string, Member>);
+          break;
+        case "device_updated":
+          handlers.onDeviceUpdated(data as DevicePayload);
+          break;
+        default:
+          break;
+      }
+    };
+
+    const scheduleReconnect = (useSseFallback: boolean) => {
+      if (closed) return;
+      handlers.onStatusChange(retryMs >= 8000 ? "offline" : "reconnecting");
+      retryTimer = window.setTimeout(() => {
+        retryMs = Math.min(15000, retryMs * 1.8);
+        if (useSseFallback) connectSse();
+        else connectWs();
+      }, retryMs);
+    };
+
+    const connectSse = () => {
       if (closed) return;
       handlers.onStatusChange(retryMs > 1000 ? "reconnecting" : "connecting");
       source = new EventSource(`${this.tunnelUrl}/api/events`);
@@ -309,22 +354,67 @@ export class HostClient {
       source.onerror = () => {
         source?.close();
         source = null;
-        if (closed) return;
-        handlers.onStatusChange(retryMs >= 8000 ? "offline" : "reconnecting");
-        retryTimer = window.setTimeout(() => {
-          retryMs = Math.min(15000, retryMs * 1.8);
-          connect();
-        }, retryMs);
+        scheduleReconnect(true);
       };
     };
 
-    connect();
+    const connectWs = () => {
+      if (closed) return;
+      handlers.onStatusChange(retryMs > 1000 ? "reconnecting" : "connecting");
+      const wsBase = this.tunnelUrl.replace(/^http/, "ws");
+      let opened = false;
+
+      try {
+        ws = new WebSocket(`${wsBase}/api/ws`);
+      } catch {
+        connectSse();
+        return;
+      }
+
+      ws.onopen = () => {
+        opened = true;
+        wsFailures = 0;
+        retryMs = 1000;
+        handlers.onStatusChange("connected");
+      };
+
+      ws.onmessage = (evt: MessageEvent<string>) => {
+        try {
+          const msg = JSON.parse(evt.data) as { event?: string; data?: unknown };
+          if (msg.event) {
+            dispatchEvent(msg.event, msg.data);
+          }
+        } catch {
+          // ignore malformed frames
+        }
+      };
+
+      ws.onerror = () => {
+        ws?.close();
+      };
+
+      ws.onclose = () => {
+        ws = null;
+        if (closed) return;
+        if (!opened) {
+          wsFailures += 1;
+          if (wsFailures >= 2) {
+            connectSse();
+            return;
+          }
+        }
+        scheduleReconnect(false);
+      };
+    };
+
+    connectWs();
 
     return () => {
       closed = true;
       if (retryTimer !== null) {
         window.clearTimeout(retryTimer);
       }
+      ws?.close();
       source?.close();
     };
   }

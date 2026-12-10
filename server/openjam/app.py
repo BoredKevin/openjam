@@ -9,7 +9,17 @@ import os
 from collections.abc import AsyncGenerator
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
+from fastapi import (
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -22,10 +32,11 @@ logger = logging.getLogger("openjam.app")
 
 
 class SSEBroadcaster:
-    """Manages active SSE subscriber queues and broadcasts JSON events."""
+    """Manages active WebSocket and SSE subscribers and broadcasts JSON events."""
 
     def __init__(self) -> None:
         self._subscribers: set[asyncio.Queue[str]] = set()
+        self._ws_subscribers: set[WebSocket] = set()
 
     def subscribe(self) -> asyncio.Queue[str]:
         q: asyncio.Queue[str] = asyncio.Queue(maxsize=100)
@@ -35,8 +46,15 @@ class SSEBroadcaster:
     def unsubscribe(self, q: asyncio.Queue[str]) -> None:
         self._subscribers.discard(q)
 
+    def subscribe_ws(self, ws: WebSocket) -> None:
+        self._ws_subscribers.add(ws)
+
+    def unsubscribe_ws(self, ws: WebSocket) -> None:
+        self._ws_subscribers.discard(ws)
+
     async def broadcast(self, event: str, data: Any) -> None:
-        payload = f"event: {event}\ndata: {json.dumps(data)}\n\n"
+        encoded = json.dumps(data)
+        payload = f"event: {event}\ndata: {encoded}\n\n"
         stale: list[asyncio.Queue[str]] = []
         for q in list(self._subscribers):
             try:
@@ -45,6 +63,17 @@ class SSEBroadcaster:
                 stale.append(q)
         for q in stale:
             self._subscribers.discard(q)
+
+        if self._ws_subscribers:
+            ws_payload = json.dumps({"event": event, "data": data})
+            stale_ws: list[WebSocket] = []
+            for ws in list(self._ws_subscribers):
+                try:
+                    await ws.send_text(ws_payload)
+                except Exception:
+                    stale_ws.append(ws)
+            for ws in stale_ws:
+                self._ws_subscribers.discard(ws)
 
 
 class JoinRequest(BaseModel):
@@ -199,13 +228,35 @@ def create_app(
     async def health() -> dict[str, str]:
         return {"app": "openjam", "version": __version__}
 
+    @app.get("/api/snapshot")
+    async def get_snapshot() -> dict[str, Any]:
+        return room_state.snapshot()
+
+    @app.websocket("/api/ws")
+    async def websocket_events(ws: WebSocket) -> None:
+        await ws.accept()
+        broadcaster.subscribe_ws(ws)
+        try:
+            await ws.send_text(
+                json.dumps({"event": "snapshot", "data": room_state.snapshot()})
+            )
+            while True:
+                try:
+                    await asyncio.wait_for(ws.receive_text(), timeout=25.0)
+                except TimeoutError:
+                    await ws.send_text(json.dumps({"event": "ping", "data": None}))
+        except (WebSocketDisconnect, Exception):
+            pass
+        finally:
+            broadcaster.unsubscribe_ws(ws)
+
     @app.get("/api/events")
     async def events(request: Request) -> StreamingResponse:
         q = broadcaster.subscribe()
 
         async def event_stream() -> AsyncGenerator[str, None]:
             try:
-                # Pad initial frame so Cloudflare/reverse proxies flush the SSE stream immediately.
+                # Pad initial frame so reverse proxies flush the SSE stream immediately.
                 yield f": {' ' * 2048}\n\n"
                 initial = f"event: snapshot\ndata: {json.dumps(room_state.snapshot())}\n\n"
                 yield initial
@@ -225,7 +276,7 @@ def create_app(
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",
-                "Connection": "keep-alive",
+                "Content-Encoding": "identity",
                 "X-Accel-Buffering": "no",
             },
         )
