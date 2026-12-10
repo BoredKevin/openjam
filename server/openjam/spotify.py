@@ -154,6 +154,7 @@ class SpotifyService:
         self.on_device_change = on_device_change
         self.client: AsyncClient | None = None
         self.player: Player | None = None
+        self._player_task: asyncio.Task[None] | None = None
         self._poll_task: asyncio.Task[None] | None = None
 
     async def connect(self, *, interactive: bool = True) -> bool:
@@ -223,13 +224,31 @@ class SpotifyService:
         logger.info("Spotify authenticated; starting Spotify Connect...")
         try:
             self.player = Player(self.client)
-            await self.player.start(reconnect=True)
-            await asyncio.wait_for(self.player.wait_until_ready(), timeout=15.0)
+            self._player_task = asyncio.create_task(self.player.start(reconnect=True))
+            ready_task = asyncio.create_task(self.player.wait_until_ready())
+            done, _ = await asyncio.wait(
+                {self._player_task, ready_task},
+                timeout=15.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                ready_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await ready_task
+                raise TimeoutError("Timed out waiting for Spotify Connect")
+            if self._player_task in done:
+                ready_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await ready_task
+                exc = self._player_task.exception()
+                raise exc if exc is not None else RuntimeError("Spotify Connect exited early")
+            await ready_task
             self._sync_devices_from_player()
             devices = getattr(self.player, "devices", None) or []
             logger.info("Spotify Connect ready (%d device(s) found).", len(devices))
         except Exception as exc:
             logger.warning("SpotAPI Connect player startup failed: %s", exc)
+            await self.close()
             return False
 
         self._poll_task = asyncio.create_task(self._state_loop())
@@ -246,6 +265,12 @@ class SpotifyService:
             with contextlib.suppress(Exception):
                 await self.player.close()
             self.player = None
+
+        if self._player_task is not None:
+            self._player_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._player_task
+            self._player_task = None
 
         if self.client is not None:
             with contextlib.suppress(Exception):

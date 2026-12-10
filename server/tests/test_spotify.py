@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -45,9 +46,13 @@ async def test_connect_uses_saved_session_with_present_attribute() -> None:
     fake_saved.info.return_value = SimpleNamespace(name="default", present=True)
     fake_saved.open = AsyncMock(return_value=MagicMock())
 
+    async def long_running_start(*, reconnect: bool = True) -> None:
+        await asyncio.Event().wait()
+
     fake_player = MagicMock()
-    fake_player.start = AsyncMock()
+    fake_player.start = MagicMock(side_effect=long_running_start)
     fake_player.wait_until_ready = AsyncMock()
+    fake_player.close = AsyncMock()
     fake_player.devices = []
 
     with (
@@ -93,9 +98,13 @@ async def test_connect_handles_keyring_error_gracefully() -> None:
     fake_saved = MagicMock()
     fake_saved.info.side_effect = RuntimeError("No recommended backend was available")
 
+    async def long_running_start(*, reconnect: bool = True) -> None:
+        await asyncio.Event().wait()
+
     fake_player = MagicMock()
-    fake_player.start = AsyncMock()
+    fake_player.start = MagicMock(side_effect=long_running_start)
     fake_player.wait_until_ready = AsyncMock()
+    fake_player.close = AsyncMock()
     fake_player.devices = []
 
     with (
