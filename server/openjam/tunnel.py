@@ -90,7 +90,9 @@ class TunnelManager:
                 f"Timed out after {timeout_sec:.0f}s waiting for cloudflared tunnel URL"
             ) from exc
 
+        logger.info("Tunnel URL acquired: %s (waiting for edge route)...", tunnel_url)
         await self._wait_for_tunnel_ready(tunnel_url)
+        logger.info("Registering room with broker %s...", self.broker_url)
         reg = await self._register_with_broker(tunnel_url)
         self.registration = reg
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())

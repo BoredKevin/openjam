@@ -17,6 +17,7 @@ from .app import create_app
 from .state import RoomState
 from .tunnel import TunnelManager
 
+logger = logging.getLogger("openjam.cli")
 DEFAULT_BROKER_URL = "https://jam.bkev.in"
 
 
@@ -85,14 +86,16 @@ async def _run_start(
     tunnel_mgr: TunnelManager | None = None
 
     try:
+        logger.info("Starting local OpenJam server on 127.0.0.1:%d...", port)
         await _wait_for_local_server(port)
 
         if no_tunnel:
             print("\n=== OpenJam Host Ready (Local Mode) ===")
             print(f"Local URL : http://127.0.0.1:{port}")
             print(f"Host PIN  : {state.hostPin}")
-            print("=======================================\n")
+            print("=======================================\n", flush=True)
         else:
+            logger.info("Starting Cloudflare Quick Tunnel...")
             tunnel_mgr = TunnelManager(port=port, broker_url=broker_url)
             reg = await tunnel_mgr.start()
             state.roomCode = reg.code
@@ -104,7 +107,7 @@ async def _run_start(
             print(f"Tunnel    : {reg.tunnel_url}")
             print("\nScan to join:")
             print(render_ascii_qr(join_url))
-            print("Press Ctrl+C to close the room and revoke the code.\n")
+            print("Press Ctrl+C to close the room and revoke the code.\n", flush=True)
 
         stop_wait = asyncio.create_task(stop_event.wait())
         done, _ = await asyncio.wait(

@@ -220,11 +220,14 @@ class SpotifyService:
                     else:
                         return False
 
+        logger.info("Spotify authenticated; starting Spotify Connect...")
         try:
             self.player = Player(self.client)
             await self.player.start(reconnect=True)
             await asyncio.wait_for(self.player.wait_until_ready(), timeout=15.0)
             self._sync_devices_from_player()
+            devices = getattr(self.player, "devices", None) or []
+            logger.info("Spotify Connect ready (%d device(s) found).", len(devices))
         except Exception as exc:
             logger.warning("SpotAPI Connect player startup failed: %s", exc)
             return False
