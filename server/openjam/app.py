@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from collections.abc import AsyncGenerator
 from typing import Any, Literal
 
@@ -351,6 +352,7 @@ def create_app(
         if item.status == "queued":
             if await _dispatch_if_connected(item.trackUri):
                 item.status = "dispatched"
+                item.dispatchedAt = time.time()
 
         await broadcaster.broadcast("queue_updated", [i.to_dict() for i in room_state.queue])
         return {"item": item.to_dict()}
@@ -366,6 +368,7 @@ def create_app(
         item.status = "queued"
         if await _dispatch_if_connected(item.trackUri):
             item.status = "dispatched"
+            item.dispatchedAt = time.time()
         await broadcaster.broadcast("queue_updated", [i.to_dict() for i in room_state.queue])
         return {"item": item.to_dict()}
 
@@ -385,7 +388,7 @@ def create_app(
         room_state.remove_queue_item(item_id)
         if item.status == "dispatched" and spotify_svc.player is not None:
             try:
-                await spotify_svc.remove_from_queue(item.trackUri)
+                await spotify_svc.remove_from_queue(item.trackUri, uid=item.connectUid)
             except Exception as exc:
                 logger.warning("Failed to remove track %s from Spotify queue: %s", item.trackUri, exc)
         await broadcaster.broadcast("queue_updated", [i.to_dict() for i in room_state.queue])
@@ -406,6 +409,13 @@ def create_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="orderedIds must match current queue items exactly",
             )
+        if spotify_svc.player is not None:
+            dispatched = [i for i in room_state.queue if i.status == "dispatched"]
+            if dispatched:
+                try:
+                    await spotify_svc.set_queue(dispatched)
+                except Exception as exc:
+                    logger.warning("Failed to sync reordered queue to Spotify Connect: %s", exc)
         await broadcaster.broadcast("queue_updated", [i.to_dict() for i in room_state.queue])
         return {"queue": [i.to_dict() for i in room_state.queue]}
 

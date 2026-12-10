@@ -79,7 +79,7 @@ export function NowPlayingHero({
   ]);
 
   const effectivePos = draggingPosMs ?? displayPosMs;
-  const hasTrack = Boolean(nowPlaying.trackUri && nowPlaying.title);
+  const hasTrack = Boolean(nowPlaying.trackUri);
   const hasVoted = nowPlaying.skipVotes.includes(memberId);
   const requiredVotes = Math.max(
     1,
@@ -121,10 +121,10 @@ export function NowPlayingHero({
       {/* Track Metadata */}
       <div className="mt-6 w-full text-center">
         <h2 className="truncate text-xl font-bold tracking-tight text-white sm:text-2xl">
-          {hasTrack ? nowPlaying.title : t("nothingPlaying")}
+          {hasTrack ? nowPlaying.title || t("unknownTrack") : t("nothingPlaying")}
         </h2>
         <p className="mt-1 truncate text-sm text-white/65">
-          {hasTrack ? nowPlaying.artist : t("nothingPlayingHint")}
+          {hasTrack ? nowPlaying.artist || t("unknownArtist") : t("nothingPlayingHint")}
         </p>
       </div>
 

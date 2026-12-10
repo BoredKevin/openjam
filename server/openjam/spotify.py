@@ -12,10 +12,15 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from spotapi import AsyncClient, Player, Public, SavedSession, browser_login
+from spotapi.catalogue import Catalogue
+from spotapi.models.playback import PlaybackTrack
 
-from .state import RoomState
+from .state import QueueItem, RoomState
 
 logger = logging.getLogger("openjam.spotify")
+
+MAX_CONNECT_QUEUE_ITEMS = 50
+MAX_TRACK_META_CACHE = 500
 
 
 def _extract_attr(obj: Any, *keys: str, default: Any = None) -> Any:
@@ -29,30 +34,51 @@ def _extract_attr(obj: Any, *keys: str, default: Any = None) -> Any:
     return default if obj is None else obj
 
 
+def _normalize_image_url(url: str | None) -> str:
+    if not url:
+        return ""
+    text = str(url)
+    if text.startswith("spotify:image:"):
+        return f"https://i.scdn.co/image/{text.split(':')[-1]}"
+    return text
+
+
+def _is_playable_uri(uri: str | None) -> bool:
+    if not uri:
+        return False
+    return uri.startswith("spotify:track:") or uri.startswith("spotify:episode:")
+
+
+def _extract_artist_names(obj: Any) -> str:
+    names: list[str] = []
+    for group_key in ("first_artist", "other_artists", "artists"):
+        items = _extract_attr(obj, group_key, "items", default=None) or []
+        for item in items:
+            name = _extract_attr(item, "profile", "name") or _extract_attr(item, "name")
+            if name and str(name) not in names:
+                names.append(str(name))
+    return ", ".join(names)
+
+
+def _extract_cover_art_url(obj: Any) -> str:
+    sources = (
+        _extract_attr(obj, "album_of_track", "cover_art", "sources", default=None)
+        or _extract_attr(obj, "cover_art", "sources", default=None)
+        or _extract_attr(obj, "images", default=None)
+        or []
+    )
+    if not sources:
+        return ""
+    best = max(sources, key=lambda s: int(_extract_attr(s, "width", default=0) or 0))
+    return _normalize_image_url(_extract_attr(best, "url", default=""))
+
+
 def normalize_track(track: Any) -> dict[str, Any]:
-    """Normalize a SpotAPI Track object/dict into OpenJam's track schema."""
+    """Normalize a SpotAPI Track/TrackDetails object/dict into OpenJam's track schema."""
     track_uri = _extract_attr(track, "uri", default="") or ""
     title = _extract_attr(track, "name", default="Unknown Track") or "Unknown Track"
-
-    # Extract artist names from Track.artists.items
-    artists_items = _extract_attr(track, "artists", "items", default=None) or []
-    artist_names: list[str] = []
-    for item in artists_items:
-        name = _extract_attr(item, "profile", "name") or _extract_attr(item, "name")
-        if name:
-            artist_names.append(str(name))
-    artist = ", ".join(artist_names) if artist_names else "Unknown Artist"
-
-    # Extract album art URL from album_of_track.cover_art.sources
-    sources = _extract_attr(track, "album_of_track", "cover_art", "sources", default=None) or []
-    album_art_url = ""
-    if sources:
-        # Prefer largest or first available cover art URL
-        best = max(
-            sources,
-            key=lambda s: int(_extract_attr(s, "width", default=0) or 0),
-        )
-        album_art_url = str(_extract_attr(best, "url", default="") or "")
+    artist = _extract_artist_names(track) or "Unknown Artist"
+    album_art_url = _extract_cover_art_url(track)
 
     duration_ms = int(
         _extract_attr(track, "duration", "total_milliseconds", default=0)
@@ -156,6 +182,10 @@ class SpotifyService:
         self.player: Player | None = None
         self._player_task: asyncio.Task[None] | None = None
         self._poll_task: asyncio.Task[None] | None = None
+        self._track_meta_cache: dict[str, dict[str, Any]] = {}
+        self._tail_next_tracks: tuple[PlaybackTrack, ...] = ()
+        self._refresh_event = asyncio.Event()
+        self._state_lock = asyncio.Lock()
 
     async def connect(self, *, interactive: bool = True) -> bool:
         """Authenticate with SpotAPI and start the Connect player + polling loop."""
@@ -224,6 +254,7 @@ class SpotifyService:
         logger.info("Spotify authenticated; starting Spotify Connect...")
         try:
             self.player = Player(self.client)
+            self.player.add_listener("state_update", self._on_player_state_update)
             self._player_task = asyncio.create_task(self.player.start(reconnect=True))
             ready_task = asyncio.create_task(self.player.wait_until_ready())
             done, _ = await asyncio.wait(
@@ -277,6 +308,93 @@ class SpotifyService:
                 await self.client.close()
             self.client = None
 
+    def _cache_track_meta(self, meta: dict[str, Any]) -> None:
+        uri = str(meta.get("trackUri") or "")
+        if not uri:
+            return
+        if uri not in self._track_meta_cache and len(self._track_meta_cache) >= MAX_TRACK_META_CACHE:
+            oldest = next(iter(self._track_meta_cache))
+            self._track_meta_cache.pop(oldest, None)
+        self._track_meta_cache[uri] = {
+            "trackUri": uri,
+            "title": str(meta.get("title") or ""),
+            "artist": str(meta.get("artist") or ""),
+            "albumArtUrl": _normalize_image_url(meta.get("albumArtUrl")),
+            "durationMs": int(meta.get("durationMs") or 0),
+            "isExplicit": bool(meta.get("isExplicit", False)),
+        }
+
+    def _seed_meta_cache_from_queue(self) -> None:
+        for item in self.state.queue:
+            if item.trackUri and item.title and item.artist:
+                if item.trackUri not in self._track_meta_cache:
+                    self._cache_track_meta(
+                        {
+                            "trackUri": item.trackUri,
+                            "title": item.title,
+                            "artist": item.artist,
+                            "albumArtUrl": item.albumArtUrl,
+                            "durationMs": item.durationMs,
+                            "isExplicit": item.isExplicit,
+                        }
+                    )
+
+    async def _resolve_track_metadata(
+        self,
+        uris: list[str],
+        *,
+        active_track_uri: str | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Resolve display metadata for sparse Spotify Connect URIs using cache + Catalogue."""
+        self._seed_meta_cache_from_queue()
+        missing: list[str] = []
+        seen: set[str] = set()
+        for uri in uris:
+            if not _is_playable_uri(uri) or uri in seen:
+                continue
+            seen.add(uri)
+            cached = self._track_meta_cache.get(uri)
+            if not cached or not cached.get("title") or not cached.get("artist"):
+                missing.append(uri)
+
+        if missing and self.client is not None:
+            try:
+                async with Catalogue(self.client) as catalogue:
+                    batch = await asyncio.wait_for(catalogue.fetch_many(missing), timeout=8.0)
+                for entry in batch:
+                    if entry.ok and entry.result is not None:
+                        meta = normalize_track(entry.result)
+                        if not meta.get("trackUri"):
+                            meta["trackUri"] = entry.value
+                        self._cache_track_meta(meta)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Catalogue metadata lookup failed for %d URI(s): %s", len(missing), exc)
+
+        if (
+            active_track_uri
+            and active_track_uri.startswith("spotify:track:")
+            and self.player is not None
+        ):
+            cached = self._track_meta_cache.get(active_track_uri)
+            if not cached or not cached.get("title"):
+                try:
+                    details = await asyncio.wait_for(
+                        self.player.current_track_details(), timeout=5.0
+                    )
+                    if details is not None:
+                        meta = normalize_track(details)
+                        if not meta.get("trackUri"):
+                            meta["trackUri"] = active_track_uri
+                        self._cache_track_meta(meta)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug("current_track_details fallback failed: %s", exc)
+
+        return self._track_meta_cache
+
     async def search(self, query: str, limit: int = 15) -> list[dict[str, Any]]:
         """Search Spotify tracks via SpotAPI Public.search."""
         cleaned = query.strip()
@@ -284,7 +402,10 @@ class SpotifyService:
             return []
         results = await Public.search(cleaned, types=("track",), limit=limit)
         tracks = getattr(results, "tracks", None) or []
-        return [normalize_track(t) for t in tracks[:limit]]
+        normalized = [normalize_track(t) for t in tracks[:limit]]
+        for item in normalized:
+            self._cache_track_meta(item)
+        return normalized
 
     def _sync_devices_from_player(self) -> bool:
         if self.player is None:
@@ -336,11 +457,37 @@ class SpotifyService:
         if self.player is None:
             raise RuntimeError("Spotify Connect player is not connected")
         await self.player.add_to_queue(track_uri)
+        self.request_refresh()
 
-    async def remove_from_queue(self, track_uri: str) -> None:
+    async def remove_from_queue(self, track_uri: str, *, uid: str | None = None) -> None:
         if self.player is None:
             raise RuntimeError("Spotify Connect player is not connected")
-        await self.player.remove_from_queue(track_uri)
+        if uid:
+            await self.player.remove_from_queue(PlaybackTrack(uri=track_uri, uid=uid))
+        else:
+            await self.player.remove_from_queue(track_uri)
+        self.request_refresh()
+
+    async def set_queue(self, items: list[QueueItem]) -> None:
+        if self.player is None:
+            raise RuntimeError("Spotify Connect player is not connected")
+        tracks = [
+            PlaybackTrack(
+                uri=item.trackUri,
+                uid=item.connectUid,
+                provider=item.provider or "queue",
+            )
+            for item in items
+        ]
+        tracks.extend(self._tail_next_tracks)
+        await self.player.set_queue(tracks)
+        self.request_refresh()
+
+    def request_refresh(self) -> None:
+        self._refresh_event.set()
+
+    async def _on_player_state_update(self, _previous: Any, _state: Any) -> None:
+        self.request_refresh()
 
     async def playback_action(self, action: str, value: int | None = None) -> None:
         if self.player is None:
@@ -369,70 +516,144 @@ class SpotifyService:
 
     async def _process_player_state(self, pstate: Any, *, now_ms: int | None = None) -> None:
         """Compare polled player state against expected interpolated state and broadcast diffs."""
-        track = getattr(pstate, "track", None)
-        track_uri = getattr(track, "uri", None) if track else None
-        title = getattr(track, "name", None) if track else None
-        artist = getattr(track, "artist", None) if track else None
-        image_url = getattr(track, "image_url", None) if track else None
-        if isinstance(image_url, str) and image_url.startswith("spotify:image:"):
-            image_url = f"https://i.scdn.co/image/{image_url.split(':')[-1]}"
-        duration_ms = int(
-            getattr(pstate, "duration_ms", 0)
-            or (getattr(track, "duration_ms", 0) if track else 0)
-            or 0
-        )
-        raw_pos = getattr(pstate, "position_ms", None)
-        if raw_pos is None:
-            raw_pos = getattr(pstate, "position", 0)
-        position_ms = int(raw_pos or 0)
-        is_playing = bool(getattr(pstate, "is_playing", False))
+        async with self._state_lock:
+            track = getattr(pstate, "track", None)
+            raw_uri = getattr(track, "uri", None) if track else None
+            track_uri = str(raw_uri) if raw_uri else None
+            title = (getattr(track, "name", None) or "") if track else None
+            artist = (getattr(track, "artist", None) or "") if track else None
+            image_url = _normalize_image_url(getattr(track, "image_url", None)) if track else None
+            duration_ms = int(
+                getattr(pstate, "duration_ms", 0)
+                or (getattr(track, "duration_ms", 0) if track else 0)
+                or 0
+            )
+            raw_pos = getattr(pstate, "position_ms", None)
+            if raw_pos is None:
+                raw_pos = getattr(pstate, "position", 0)
+            position_ms = int(raw_pos or 0)
+            is_playing = bool(getattr(pstate, "is_playing", False))
 
-        np = self.state.nowPlaying
-        current_ms = int(time.time() * 1000) if now_ms is None else now_ms
-        elapsed_ms = max(0, current_ms - np.updatedAt) if np.isPlaying else 0
-        expected_pos = np.positionMs + elapsed_ms
+            has_next_tracks = hasattr(pstate, "next_tracks")
+            visible_next: list[Any] = []
+            if has_next_tracks:
+                raw_next = getattr(pstate, "next_tracks", None) or ()
+                playable_next = [t for t in raw_next if _is_playable_uri(getattr(t, "uri", None))]
+                visible_next = playable_next[:MAX_CONNECT_QUEUE_ITEMS]
+                self._tail_next_tracks = tuple(playable_next[MAX_CONNECT_QUEUE_ITEMS:])
 
-        track_changed = np.trackUri != track_uri
-        changed = (
-            track_changed
-            or np.isPlaying != is_playing
-            or np.durationMs != duration_ms
-            or abs(expected_pos - position_ms) >= 2000
-        )
+            uris_to_resolve: list[str] = []
+            if track_uri and (not title or not artist or not image_url or not duration_ms):
+                uris_to_resolve.append(track_uri)
+            for item in visible_next:
+                item_uri = str(getattr(item, "uri", "") or "")
+                if not item_uri:
+                    continue
+                if (
+                    not getattr(item, "name", "")
+                    or not getattr(item, "artist", "")
+                    or not getattr(item, "image_url", None)
+                    or not getattr(item, "duration_ms", 0)
+                ):
+                    uris_to_resolve.append(item_uri)
 
-        queue_changed = False
-        if track_changed:
-            np.skipVotes.clear()
-            queue_changed = self.state.mark_track_started(track_uri)
-
-        np.trackUri = track_uri
-        np.title = title
-        np.artist = artist
-        np.albumArtUrl = image_url
-        np.durationMs = duration_ms
-        np.positionMs = position_ms
-        np.isPlaying = is_playing
-        np.updatedAt = current_ms
-
-        device_changed = self._sync_devices_from_player()
-
-        if queue_changed and self.on_queue_change is not None:
-            await self.on_queue_change([i.to_dict() for i in self.state.queue])
-
-        if device_changed and self.on_device_change is not None:
-            await self.on_device_change(
-                {
-                    "activeDeviceId": self.state.activeDeviceId,
-                    "activeDeviceName": self.state.activeDeviceName,
-                }
+            meta_cache = await self._resolve_track_metadata(
+                uris_to_resolve,
+                active_track_uri=track_uri,
             )
 
-        if changed and self.on_now_playing_change is not None:
-            await self.on_now_playing_change(np.to_dict())
+            if track_uri:
+                cached_np = meta_cache.get(track_uri)
+                if cached_np:
+                    if not title:
+                        title = cached_np.get("title") or title
+                    if not artist:
+                        artist = cached_np.get("artist") or artist
+                    if not image_url:
+                        image_url = cached_np.get("albumArtUrl") or image_url
+                    if not duration_ms:
+                        duration_ms = int(cached_np.get("durationMs") or 0)
+
+            np = self.state.nowPlaying
+            current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+            elapsed_ms = max(0, current_ms - np.updatedAt) if np.isPlaying else 0
+            expected_pos = np.positionMs + elapsed_ms
+
+            track_changed = np.trackUri != track_uri
+            changed = (
+                track_changed
+                or np.title != title
+                or np.artist != artist
+                or np.albumArtUrl != image_url
+                or np.isPlaying != is_playing
+                or np.durationMs != duration_ms
+                or abs(expected_pos - position_ms) >= 2000
+            )
+
+            queue_changed = False
+            if track_changed:
+                np.skipVotes.clear()
+                queue_changed = self.state.mark_track_started(track_uri)
+
+            np.trackUri = track_uri
+            np.title = title
+            np.artist = artist
+            np.albumArtUrl = image_url
+            np.durationMs = duration_ms
+            np.positionMs = position_ms
+            np.isPlaying = is_playing
+            np.updatedAt = current_ms
+
+            if has_next_tracks:
+                connect_entries: list[dict[str, Any]] = []
+                for item in visible_next:
+                    item_uri = str(getattr(item, "uri", "") or "")
+                    cached_item = meta_cache.get(item_uri, {})
+                    item_title = getattr(item, "name", "") or cached_item.get("title") or ""
+                    item_artist = getattr(item, "artist", "") or cached_item.get("artist") or ""
+                    item_art = (
+                        _normalize_image_url(getattr(item, "image_url", None))
+                        or cached_item.get("albumArtUrl")
+                        or ""
+                    )
+                    item_duration = int(
+                        getattr(item, "duration_ms", 0) or cached_item.get("durationMs") or 0
+                    )
+                    connect_entries.append(
+                        {
+                            "trackUri": item_uri,
+                            "uid": getattr(item, "uid", None),
+                            "provider": getattr(item, "provider", None),
+                            "title": item_title,
+                            "artist": item_artist,
+                            "albumArtUrl": item_art,
+                            "durationMs": item_duration,
+                            "isExplicit": bool(cached_item.get("isExplicit", False)),
+                        }
+                    )
+                if self.state.sync_connect_queue(connect_entries):
+                    queue_changed = True
+
+            device_changed = self._sync_devices_from_player()
+
+            if queue_changed and self.on_queue_change is not None:
+                await self.on_queue_change([i.to_dict() for i in self.state.queue])
+
+            if device_changed and self.on_device_change is not None:
+                await self.on_device_change(
+                    {
+                        "activeDeviceId": self.state.activeDeviceId,
+                        "activeDeviceName": self.state.activeDeviceName,
+                    }
+                )
+
+            if changed and self.on_now_playing_change is not None:
+                await self.on_now_playing_change(np.to_dict())
 
     async def _state_loop(self) -> None:
-        """Poll SpotAPI Connect player state every 2 seconds and broadcast diffs."""
+        """Poll SpotAPI Connect player state every 2 seconds or on dealer state_update."""
         while True:
+            self._refresh_event.clear()
             if self.player is not None:
                 pstate = None
                 try:
@@ -450,4 +671,5 @@ class SpotifyService:
                         raise
                     except Exception as exc:
                         logger.warning("Player state processing error: %s", exc)
-            await asyncio.sleep(2.0)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._refresh_event.wait(), timeout=2.0)

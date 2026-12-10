@@ -13,6 +13,8 @@ from typing import Any, Literal
 Role = Literal["host", "cohost", "guest"]
 SkipMode = Literal["vote", "none", "anyone"]
 QueueStatus = Literal["pending_approval", "queued", "dispatched"]
+QueueSource = Literal["openjam", "connect"]
+SPOTIFY_QUEUE_ACTOR = "__spotify__"
 
 AVATAR_COLORS = (
     "#FF3B30",
@@ -91,6 +93,10 @@ class QueueItem:
     addedBy: str
     status: QueueStatus = "queued"
     skipVotes: list[str] = field(default_factory=list)
+    source: QueueSource = "openjam"
+    provider: str | None = None
+    connectUid: str | None = None
+    dispatchedAt: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -104,6 +110,8 @@ class QueueItem:
             "addedBy": self.addedBy,
             "status": self.status,
             "skipVotes": list(self.skipVotes),
+            "source": self.source,
+            "provider": self.provider,
         }
 
 
@@ -325,6 +333,95 @@ class RoomState:
             return False
         self.queue = [by_id[item_id] for item_id in ordered_ids]
         return True
+
+    def sync_connect_queue(
+        self,
+        connect_entries: list[dict[str, Any]],
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Reconcile RoomState.queue with Spotify Connect's live next_tracks."""
+        current_time = time.time() if now is None else now
+        previous_serialized = [item.to_dict() for item in self.queue]
+
+        pending_items = [item for item in self.queue if item.status == "pending_approval"]
+        queued_items = [item for item in self.queue if item.status == "queued"]
+        dispatched_pool = [item for item in self.queue if item.status == "dispatched"]
+        used_indices: set[int] = set()
+
+        def _claim_match(uid: str | None, track_uri: str) -> QueueItem | None:
+            if uid:
+                for idx, candidate in enumerate(dispatched_pool):
+                    if idx not in used_indices and candidate.connectUid == uid:
+                        used_indices.add(idx)
+                        return candidate
+            for idx, candidate in enumerate(dispatched_pool):
+                if idx not in used_indices and candidate.trackUri == track_uri:
+                    used_indices.add(idx)
+                    return candidate
+            return None
+
+        reconciled: list[QueueItem] = []
+        seen_ids: set[str] = set()
+
+        for idx, entry in enumerate(connect_entries):
+            track_uri = str(entry.get("trackUri") or "")
+            if not track_uri:
+                continue
+            uid = entry.get("uid")
+            uid_str = str(uid) if uid else None
+            provider = entry.get("provider")
+            provider_str = str(provider) if provider else None
+
+            matched = _claim_match(uid_str, track_uri)
+            if matched is not None:
+                matched.connectUid = uid_str
+                matched.provider = provider_str
+                if not matched.title and entry.get("title"):
+                    matched.title = str(entry["title"])
+                if not matched.artist and entry.get("artist"):
+                    matched.artist = str(entry["artist"])
+                if not matched.albumArtUrl and entry.get("albumArtUrl"):
+                    matched.albumArtUrl = str(entry["albumArtUrl"])
+                if not matched.durationMs and entry.get("durationMs"):
+                    matched.durationMs = int(entry["durationMs"])
+                if not matched.isExplicit and entry.get("isExplicit"):
+                    matched.isExplicit = bool(entry["isExplicit"])
+                seen_ids.add(matched.id)
+                reconciled.append(matched)
+                continue
+
+            base_id = f"connect:{uid_str}" if uid_str else f"connect:{idx}:{track_uri}"
+            item_id = base_id if base_id not in seen_ids else f"{base_id}:{idx}"
+            seen_ids.add(item_id)
+            reconciled.append(
+                QueueItem(
+                    id=item_id,
+                    trackUri=track_uri,
+                    title=str(entry.get("title") or ""),
+                    artist=str(entry.get("artist") or ""),
+                    albumArtUrl=str(entry.get("albumArtUrl") or ""),
+                    durationMs=int(entry.get("durationMs") or 0),
+                    isExplicit=bool(entry.get("isExplicit", False)),
+                    addedBy=SPOTIFY_QUEUE_ACTOR,
+                    status="dispatched",
+                    source="connect",
+                    provider=provider_str,
+                    connectUid=uid_str,
+                )
+            )
+
+        # Keep recently dispatched OpenJam tracks briefly until Connect echoes them.
+        for idx, candidate in enumerate(dispatched_pool):
+            if idx in used_indices or candidate.source != "openjam":
+                continue
+            if candidate.trackUri == self.nowPlaying.trackUri:
+                continue
+            if candidate.dispatchedAt is not None and (current_time - candidate.dispatchedAt) < 6.0:
+                reconciled.append(candidate)
+
+        self.queue = reconciled + queued_items + pending_items
+        return [item.to_dict() for item in self.queue] != previous_serialized
 
     def register_skip_vote(self, member: Member) -> tuple[bool, int, int]:
         """Register a skip vote for the currently playing track.

@@ -33,6 +33,8 @@ export interface QueueItem {
   addedBy: string;
   status: QueueStatus;
   skipVotes: string[];
+  source?: "openjam" | "connect";
+  provider?: string | null;
 }
 
 export interface NowPlaying {

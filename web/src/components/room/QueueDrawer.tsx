@@ -48,7 +48,10 @@ export function QueueDrawer({
   };
 
   const renderTrackRow = (item: QueueItem, isPending: boolean) => {
-    const adderName = members[item.addedBy]?.displayName || t("unknownGuest");
+    const adderName =
+      item.addedBy === "__spotify__"
+        ? t("addedBySpotify")
+        : members[item.addedBy]?.displayName || t("unknownGuest");
     const canDelete = isPrivileged || item.addedBy === memberId;
 
     return (
@@ -60,7 +63,7 @@ export function QueueDrawer({
           {item.albumArtUrl ? (
             <img
               src={item.albumArtUrl}
-              alt={item.title}
+              alt={item.title || t("unknownTrack")}
               className="h-full w-full object-cover"
             />
           ) : (
@@ -71,8 +74,12 @@ export function QueueDrawer({
         </div>
 
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-semibold text-white">{item.title}</p>
-          <p className="truncate text-xs text-white/60">{item.artist}</p>
+          <p className="truncate text-sm font-semibold text-white">
+            {item.title || t("unknownTrack")}
+          </p>
+          <p className="truncate text-xs text-white/60">
+            {item.artist || t("unknownArtist")}
+          </p>
           <div className="mt-0.5 flex items-center gap-2 text-[11px] text-white/45">
             <span>
               {t("addedBy")} {adderName}
