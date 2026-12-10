@@ -65,6 +65,7 @@ export async function resolveRoomCode(code: string): Promise<string> {
   }
   const broker = getBrokerBaseUrl();
   const res = await fetch(`${broker}/api/resolve/${cleaned}`, {
+    cache: "no-store",
     headers: { Accept: "application/json" },
   });
   if (!res.ok) {

@@ -5,19 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import re
-from dataclasses import dataclass
-import os, shutil, sys
+import shutil
+import sys
 from pathlib import Path
-
-def _cloudflared_bin() -> str:
-    name = "cloudflared.exe" if os.name == "nt" else "cloudflared"
-    meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
-        bundled = Path(meipass) / name
-        if bundled.exists():
-            return str(bundled)
-    return shutil.which(name) or name
+from dataclasses import dataclass
 
 import httpx
 
@@ -35,6 +28,18 @@ class TunnelRegistration:
     expires_in_sec: int
 
 
+
+def _cloudflared_bin() -> str:
+    """Locate bundled cloudflared binary inside PyInstaller _MEIPASS or PATH."""
+    name = "cloudflared.exe" if os.name == "nt" else "cloudflared"
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / name
+        if bundled.exists():
+            return str(bundled)
+    return shutil.which(name) or name
+
+
 class TunnelManager:
     """Manages the cloudflared subprocess and broker code lifecycle."""
 
@@ -50,7 +55,7 @@ class TunnelManager:
         """Spawn cloudflared, wait for the trycloudflare URL, and register with the broker."""
         local_url = f"http://127.0.0.1:{self.port}"
         self.process = await asyncio.create_subprocess_exec(
-            "cloudflared",
+            _cloudflared_bin(),
             "tunnel",
             "--url",
             local_url,
@@ -92,9 +97,9 @@ class TunnelManager:
         return reg
 
     async def _wait_for_tunnel_ready(self, tunnel_url: str, timeout_sec: float = 20.0) -> None:
-        """Wait until the trycloudflare.com edge route forwards /api/v1/health to us."""
+        """Wait until the trycloudflare.com edge route forwards /api/health to us."""
         deadline = asyncio.get_running_loop().time() + timeout_sec
-        health_url = f"{tunnel_url}/api/v1/health"
+        health_url = f"{tunnel_url}/api/health"
         async with httpx.AsyncClient(timeout=2.5) as client:
             while asyncio.get_running_loop().time() < deadline:
                 try:
@@ -107,7 +112,7 @@ class TunnelManager:
         logger.warning("Tunnel %s did not respond to local health probe within %.0fs", tunnel_url, timeout_sec)
 
     async def _register_with_broker(self, tunnel_url: str) -> TunnelRegistration:
-        endpoint = f"{self.broker_url}/api/v1/register"
+        endpoint = f"{self.broker_url}/api/register"
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(endpoint, json={"tunnelUrl": tunnel_url})
             if resp.status_code >= 400:
@@ -128,7 +133,7 @@ class TunnelManager:
             await asyncio.sleep(HEARTBEAT_INTERVAL_SEC)
             if self.registration is None:
                 break
-            endpoint = f"{self.broker_url}/api/v1/heartbeat/{self.registration.code}"
+            endpoint = f"{self.broker_url}/api/heartbeat/{self.registration.code}"
             headers = {"Authorization": f"Bearer {self.registration.revoke_token}"}
             try:
                 async with httpx.AsyncClient(timeout=10.0) as client:
@@ -151,7 +156,7 @@ class TunnelManager:
         if self.registration is not None:
             reg = self.registration
             self.registration = None
-            endpoint = f"{self.broker_url}/api/v1/register/{reg.code}"
+            endpoint = f"{self.broker_url}/api/register/{reg.code}"
             headers = {"Authorization": f"Bearer {reg.revoke_token}"}
             try:
                 async with httpx.AsyncClient(timeout=5.0) as client:

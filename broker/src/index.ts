@@ -1,5 +1,3 @@
-const BROKER_VERSION = "0.1.0";
-const API_VERSION = "v1";
 const TUNNEL_URL_REGEX = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/;
 const CODE_REGEX = /^\d{6}$/;
 const ROOM_TTL_SEC = 7200;
@@ -24,6 +22,7 @@ function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string,
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
       ...CORS_HEADERS,
       ...extraHeaders,
     },
@@ -105,7 +104,7 @@ async function checkRegisterKvQuota(env: Env, ip: string): Promise<boolean> {
 
 async function verifyTunnelHealth(tunnelUrl: string): Promise<boolean> {
   try {
-    const res = await fetch(`${tunnelUrl}/api/v1/health`, {
+    const res = await fetch(`${tunnelUrl}/api/health`, {
       method: "GET",
       headers: { Accept: "application/json" },
       signal: AbortSignal.timeout(HANDSHAKE_TIMEOUT_MS),
@@ -248,9 +247,12 @@ async function handleResolve(code: string, request: Request, env: Env): Promise<
 
   try {
     const record = JSON.parse(raw) as RoomRecord;
+    if (!record || typeof record.tunnelUrl !== "string" || !record.tunnelUrl) {
+      return jsonResponse({ error: "Corrupt room record" }, 500);
+    }
     return jsonResponse({ tunnelUrl: record.tunnelUrl }, 200);
   } catch {
-    return jsonResponse({ error: "Room not found" }, 404);
+    return jsonResponse({ error: "Corrupt room record" }, 500);
   }
 }
 
@@ -281,27 +283,23 @@ export default {
     }
 
     const url = new URL(request.url);
-    const path = url.pathname;
+    const path = url.pathname.replace(/\/+$/, "");
 
-    if (request.method === "GET" && path === "/api/v1/health") {
-      return jsonResponse({ app: "openjam-broker", version: BROKER_VERSION, apiVersion: API_VERSION });
-    }
-
-    if (request.method === "POST" && path === "/api/v1/register") {
+    if (request.method === "POST" && path === "/api/register") {
       return handleRegister(request, env);
     }
 
-    const resolveMatch = /^\/api\/v1\/resolve\/([^/]+)$/.exec(path);
+    const resolveMatch = /^\/api\/resolve\/([^/]+)$/.exec(path);
     if (request.method === "GET" && resolveMatch) {
       return handleResolve(resolveMatch[1], request, env);
     }
 
-    const heartbeatMatch = /^\/api\/v1\/heartbeat\/([^/]+)$/.exec(path);
+    const heartbeatMatch = /^\/api\/heartbeat\/([^/]+)$/.exec(path);
     if (request.method === "POST" && heartbeatMatch) {
       return handleHeartbeat(heartbeatMatch[1], request, env);
     }
 
-    const deleteMatch = /^\/api\/v1\/register\/([^/]+)$/.exec(path);
+    const deleteMatch = /^\/api\/register\/([^/]+)$/.exec(path);
     if (request.method === "DELETE" && deleteMatch) {
       return handleDelete(deleteMatch[1], request, env);
     }

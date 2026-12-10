@@ -68,13 +68,13 @@ async def test_tunnel_manager_register_and_revoke() -> None:
         assert reg.revoke_token == "secret-revoke-token"
 
         mock_client.post.assert_awaited_once_with(
-            "https://jam.bkev.in/api/v1/register",
+            "https://jam.bkev.in/api/register",
             json={"tunnelUrl": "https://gentle-breeze-1234.trycloudflare.com"},
         )
 
         await mgr.stop()
         mock_client.delete.assert_awaited_once_with(
-            "https://jam.bkev.in/api/v1/register/482915",
+            "https://jam.bkev.in/api/register/482915",
             headers={"Authorization": "Bearer secret-revoke-token"},
         )
         fake_proc.terminate.assert_called_once()

@@ -160,8 +160,20 @@ export function App() {
     }
     setJoining(true);
     setJoinError(null);
+    let tunnelUrl: string;
     try {
-      const tunnelUrl = await resolveRoomCode(clean);
+      tunnelUrl = await resolveRoomCode(clean);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        if (err.status === 429) setJoinError(t("errRateLimited"));
+        else setJoinError(t("errConnectionFailed"));
+      } else {
+        setJoinError(t("errConnectionFailed"));
+      }
+      setJoining(false);
+      return;
+    }
+    try {
       const client = new HostClient(tunnelUrl);
       const joined = await client.join(displayName);
       const next: StoredSession = {

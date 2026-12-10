@@ -1,3 +1,5 @@
+"""PyInstaller entrypoint for standalone OpenJam binaries."""
+
 import sys
 from openjam.cli import main
 

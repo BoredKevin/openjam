@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -117,8 +118,25 @@ class SpotifyService:
                 try:
                     self.client = await browser_login(saved=saved)
                 except Exception as login_exc:
-                    logger.warning("Spotify browser login failed: %s", login_exc)
-                    return False
+                    logger.warning("Spotify browser login unavailable: %s", login_exc)
+                    if sys.stdin.isatty():
+                        try:
+                            pasted = input(
+                                "Paste your Spotify sp_dc cookie (or press Enter to skip): "
+                            ).strip()
+                        except EOFError:
+                            pasted = ""
+                        if pasted:
+                            try:
+                                saved.save(pasted)
+                                self.client = await saved.open()
+                            except Exception as paste_exc:
+                                logger.warning("Failed to open pasted sp_dc session: %s", paste_exc)
+                                return False
+                        else:
+                            return False
+                    else:
+                        return False
             else:
                 logger.warning("Spotify authentication failed: %s", exc)
                 return False

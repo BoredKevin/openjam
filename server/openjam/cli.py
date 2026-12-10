@@ -7,56 +7,17 @@ import asyncio
 import contextlib
 import io
 import logging
-import re
 import signal
 import sys
 
-import httpx
 import qrcode
 import uvicorn
 
-from . import __version__
 from .app import create_app
 from .state import RoomState
 from .tunnel import TunnelManager
 
 DEFAULT_BROKER_URL = "https://jam.bkev.in"
-GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/BoredKevin/openjam/releases/latest"
-SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)")
-logger = logging.getLogger("openjam.cli")
-
-
-def parse_semver(version_str: str) -> tuple[int, int, int] | None:
-    match = SEMVER_RE.match(version_str.strip())
-    if not match:
-        return None
-    return int(match.group(1)), int(match.group(2)), int(match.group(3))
-
-
-async def check_for_update(
-    *,
-    current_version: str = __version__,
-    release_url: str = GITHUB_LATEST_RELEASE_URL,
-) -> str | None:
-    """Return latest version tag if a newer semver release exists, else None."""
-    current = parse_semver(current_version)
-    if current is None:
-        return None
-    try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            resp = await client.get(
-                release_url,
-                headers={"Accept": "application/vnd.github+json"},
-            )
-            if resp.status_code != 200:
-                return None
-            tag = str(resp.json().get("tag_name", "")).strip()
-            latest = parse_semver(tag)
-            if latest is not None and latest > current:
-                return tag if tag.startswith("v") else f"v{tag}"
-    except Exception:
-        return None
-    return None
 
 
 def format_room_code(code: str) -> str:
@@ -98,12 +59,6 @@ async def _run_start(
     state = RoomState(room_name=room_name)
     app = create_app(state=state)
     spotify = app.state.spotify
-
-    latest_tag = await check_for_update()
-    if latest_tag is not None:
-        msg = f"A newer version of OpenJam ({latest_tag}) is available (current: v{__version__}). Please update."
-        logger.warning(msg)
-        print(f"WARNING: {msg}")
 
     if not no_spotify:
         connected = await spotify.connect(interactive=True)

@@ -30,26 +30,26 @@ def _make_test_app(pin: str = "4242") -> tuple[Any, RoomState, AsyncMock]:
 def test_health_endpoint() -> None:
     app, _, _ = _make_test_app()
     client = TestClient(app)
-    res = client.get("/api/v1/health")
+    res = client.get("/api/health")
     assert res.status_code == 200
-    assert res.json() == {"app": "openjam", "version": "0.1.0", "apiVersion": "v1"}
+    assert res.json() == {"app": "openjam", "version": "1.0.0"}
 
 
 def test_join_and_host_verify() -> None:
     app, _, _ = _make_test_app(pin="1337")
     client = TestClient(app)
 
-    join_res = client.post("/api/v1/join", json={"displayName": "Alice"})
+    join_res = client.post("/api/join", json={"displayName": "Alice"})
     assert join_res.status_code == 200
     guest = join_res.json()
     assert guest["role"] == "guest"
     assert guest["memberId"]
     assert guest["token"]
 
-    bad_pin = client.post("/api/v1/host/verify", json={"pin": "0000", "memberId": guest["memberId"]})
+    bad_pin = client.post("/api/host/verify", json={"pin": "0000", "memberId": guest["memberId"]})
     assert bad_pin.status_code == 403
 
-    good_pin = client.post("/api/v1/host/verify", json={"pin": "1337", "memberId": guest["memberId"]})
+    good_pin = client.post("/api/host/verify", json={"pin": "1337", "memberId": guest["memberId"]})
     assert good_pin.status_code == 200
     host = good_pin.json()
     assert host["role"] == "host"
@@ -64,7 +64,7 @@ async def test_queue_dispatches_to_spotify_and_broadcasts_sse() -> None:
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        join_res = await client.post("/api/v1/join", json={"displayName": "Bob"})
+        join_res = await client.post("/api/join", json={"displayName": "Bob"})
         token = join_res.json()["token"]
 
         track_payload = {
@@ -76,7 +76,7 @@ async def test_queue_dispatches_to_spotify_and_broadcasts_sse() -> None:
             "isExplicit": False,
         }
         q_res = await client.post(
-            "/api/v1/queue",
+            "/api/queue",
             json=track_payload,
             headers={"Authorization": f"Bearer {token}"},
         )
@@ -98,14 +98,14 @@ def test_permissions_explicit_cap_and_approval() -> None:
     app, state, fake_player = _make_test_app(pin="5555")
     client = TestClient(app)
 
-    host = client.post("/api/v1/host/verify", json={"pin": "5555"}).json()
-    guest = client.post("/api/v1/join", json={"displayName": "Eve"}).json()
+    host = client.post("/api/host/verify", json={"pin": "5555"}).json()
+    guest = client.post("/api/join", json={"displayName": "Eve"}).json()
     host_headers = {"Authorization": f"Bearer {host['token']}"}
     guest_headers = {"Authorization": f"Bearer {guest['token']}"}
 
     # Enable explicit block, requireApproval, and maxQueuedPerGuest=2
     patch_res = client.patch(
-        "/api/v1/permissions",
+        "/api/permissions",
         json={"blockExplicit": True, "requireApproval": True, "maxQueuedPerGuest": 2},
         headers=host_headers,
     )
@@ -114,13 +114,13 @@ def test_permissions_explicit_cap_and_approval() -> None:
 
     # Guest cannot patch permissions
     assert (
-        client.patch("/api/v1/permissions", json={"blockExplicit": False}, headers=guest_headers).status_code
+        client.patch("/api/permissions", json={"blockExplicit": False}, headers=guest_headers).status_code
         == 403
     )
 
     # Explicit track blocked for guest
     explicit_res = client.post(
-        "/api/v1/queue",
+        "/api/queue",
         json={
             "trackUri": "spotify:track:explicit1",
             "title": "Explicit Track",
@@ -133,7 +133,7 @@ def test_permissions_explicit_cap_and_approval() -> None:
 
     # Clean track goes to pending_approval without dispatching to Spotify
     clean_res = client.post(
-        "/api/v1/queue",
+        "/api/queue",
         json={
             "trackUri": "spotify:track:clean1",
             "title": "Clean Track",
@@ -148,7 +148,7 @@ def test_permissions_explicit_cap_and_approval() -> None:
     fake_player.add_to_queue.assert_not_called()
 
     # Host approves -> dispatched to Spotify
-    approve_res = client.post(f"/api/v1/queue/{item_id}/approve", headers=host_headers)
+    approve_res = client.post(f"/api/queue/{item_id}/approve", headers=host_headers)
     assert approve_res.status_code == 200
     assert approve_res.json()["item"]["status"] == "dispatched"
     fake_player.add_to_queue.assert_awaited_once_with("spotify:track:clean1")
@@ -158,30 +158,30 @@ def test_vote_skip_and_member_moderation() -> None:
     app, _, fake_player = _make_test_app(pin="7777")
     client = TestClient(app)
 
-    host = client.post("/api/v1/host/verify", json={"pin": "7777"}).json()
-    g1 = client.post("/api/v1/join", json={"displayName": "G1"}).json()
-    g2 = client.post("/api/v1/join", json={"displayName": "G2"}).json()
-    g3 = client.post("/api/v1/join", json={"displayName": "G3"}).json()
+    host = client.post("/api/host/verify", json={"pin": "7777"}).json()
+    g1 = client.post("/api/join", json={"displayName": "G1"}).json()
+    g2 = client.post("/api/join", json={"displayName": "G2"}).json()
+    g3 = client.post("/api/join", json={"displayName": "G3"}).json()
 
     # 4 active members, voteSkipRatio=0.5 -> 2 votes needed
-    v1 = client.post("/api/v1/playback/vote-skip", headers={"Authorization": f"Bearer {g1['token']}"})
+    v1 = client.post("/api/playback/vote-skip", headers={"Authorization": f"Bearer {g1['token']}"})
     assert v1.status_code == 200
     assert v1.json() == {"skipped": False, "votes": 1, "required": 2}
     fake_player.next.assert_not_called()
 
-    v2 = client.post("/api/v1/playback/vote-skip", headers={"Authorization": f"Bearer {g2['token']}"})
+    v2 = client.post("/api/playback/vote-skip", headers={"Authorization": f"Bearer {g2['token']}"})
     assert v2.status_code == 200
     assert v2.json()["skipped"] is True
     fake_player.next.assert_awaited_once()
 
     # Host bans G3 -> G3 token rejected
     ban_res = client.post(
-        f"/api/v1/members/{g3['memberId']}/ban",
+        f"/api/members/{g3['memberId']}/ban",
         headers={"Authorization": f"Bearer {host['token']}"},
     )
     assert ban_res.status_code == 200
     assert (
-        client.post("/api/v1/playback/vote-skip", headers={"Authorization": f"Bearer {g3['token']}"}).status_code
+        client.post("/api/playback/vote-skip", headers={"Authorization": f"Bearer {g3['token']}"}).status_code
         == 401
     )
 
@@ -220,9 +220,9 @@ def test_rejects_unsigned_member_id_impersonation() -> None:
     app, _, _ = _make_test_app()
     client = TestClient(app)
 
-    guest = client.post("/api/v1/join", json={"displayName": "Victim"}).json()
+    guest = client.post("/api/join", json={"displayName": "Victim"}).json()
     res = client.post(
-        "/api/v1/queue",
+        "/api/queue",
         json={
             "trackUri": "spotify:track:1",
             "title": "Spoof",
@@ -238,16 +238,16 @@ def test_host_pin_brute_force_lockout() -> None:
     client = TestClient(app)
 
     for attempt in range(4):
-        res = client.post("/api/v1/host/verify", json={"pin": f"000{attempt}"})
+        res = client.post("/api/host/verify", json={"pin": f"000{attempt}"})
         assert res.status_code == 403
 
     # 5th failed attempt triggers 429 lockout
-    fifth = client.post("/api/v1/host/verify", json={"pin": "9999"})
+    fifth = client.post("/api/host/verify", json={"pin": "9999"})
     assert fifth.status_code == 429
     assert "Retry-After" in fifth.headers
 
     # Even the correct PIN is rejected while locked out
-    sixth = client.post("/api/v1/host/verify", json={"pin": "2468"})
+    sixth = client.post("/api/host/verify", json={"pin": "2468"})
     assert sixth.status_code == 429
 
 
@@ -346,7 +346,7 @@ async def test_device_updated_demote_and_vite_cors() -> None:
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         # Vite dev origin CORS check
         preflight = await client.options(
-            "/api/v1/health",
+            "/api/health",
             headers={
                 "Origin": "http://localhost:5173",
                 "Access-Control-Request-Method": "GET",
@@ -354,21 +354,21 @@ async def test_device_updated_demote_and_vite_cors() -> None:
         )
         assert preflight.headers.get("access-control-allow-origin") == "http://localhost:5173"
 
-        host = (await client.post("/api/v1/host/verify", json={"pin": "8888"})).json()
-        guest = (await client.post("/api/v1/join", json={"displayName": "Cohost"})).json()
+        host = (await client.post("/api/host/verify", json={"pin": "8888"})).json()
+        guest = (await client.post("/api/join", json={"displayName": "Cohost"})).json()
         host_headers = {"Authorization": f"Bearer {host['token']}"}
 
         # Promote then demote
-        prom = await client.post(f"/api/v1/members/{guest['memberId']}/promote", headers=host_headers)
+        prom = await client.post(f"/api/members/{guest['memberId']}/promote", headers=host_headers)
         assert prom.status_code == 200
         assert state.members[guest["memberId"]].role == "cohost"
 
-        dem = await client.post(f"/api/v1/members/{guest['memberId']}/demote", headers=host_headers)
+        dem = await client.post(f"/api/members/{guest['memberId']}/demote", headers=host_headers)
         assert dem.status_code == 200
         assert state.members[guest["memberId"]].role == "guest"
 
         # Device select broadcasts device_updated
-        dev_res = await client.post("/api/v1/devices/dev1", headers=host_headers)
+        dev_res = await client.post("/api/devices/dev1", headers=host_headers)
         assert dev_res.status_code == 200
         assert dev_res.json() == {
             "activeDeviceId": "dev1",
