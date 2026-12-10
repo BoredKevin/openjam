@@ -75,6 +75,69 @@ def normalize_track(track: Any) -> dict[str, Any]:
     }
 
 
+async def _launch_playwright_channel_login(
+    saved: SavedSession | None,
+    *,
+    channel: str,
+    timeout: float = 180.0,
+) -> AsyncClient:
+    """Open Spotify login using a system-installed browser channel via Playwright."""
+    from playwright.async_api import async_playwright
+
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=False, channel=channel)
+        try:
+            context = await browser.new_context()
+            page = await context.new_page()
+            await page.goto(
+                "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F"
+            )
+            deadline = time.monotonic() + timeout
+            cookie: str | None = None
+            while time.monotonic() < deadline:
+                if page.is_closed():
+                    raise RuntimeError("Spotify login window was closed")
+                cookies = await context.cookies("https://open.spotify.com")
+                cookie = next(
+                    (
+                        item["value"]
+                        for item in cookies
+                        if item.get("name") == "sp_dc" and item.get("value")
+                    ),
+                    None,
+                )
+                if isinstance(cookie, str) and cookie:
+                    break
+                await asyncio.sleep(0.25)
+            else:
+                raise TimeoutError("Timed out waiting for Spotify login")
+        finally:
+            await browser.close()
+
+    client = await AsyncClient.from_cookies(f"sp_dc={cookie}")
+    if saved is not None:
+        try:
+            await asyncio.to_thread(saved.save, cookie)
+        except Exception as exc:
+            logger.warning("Could not persist Spotify session to keyring: %s", exc)
+    return client
+
+
+async def _browser_login_with_fallback(saved: SavedSession | None) -> AsyncClient:
+    """Try SpotAPI's Playwright Chromium login, falling back to system Edge/Chrome."""
+    try:
+        return await browser_login(saved=saved)
+    except Exception as first_exc:
+        last_exc: Exception = first_exc
+        for channel in ("msedge", "chrome"):
+            try:
+                logger.info("Trying Spotify login with system %s browser...", channel)
+                return await _launch_playwright_channel_login(saved, channel=channel)
+            except Exception as chan_exc:
+                last_exc = chan_exc
+        raise last_exc
+
+
 class SpotifyService:
     """Manages SpotAPI authentication, track search, Connect commands, and state polling."""
 
@@ -98,25 +161,44 @@ class SpotifyService:
         saved = SavedSession()
         cookie = os.environ.get("SPOTIFY_COOKIE", "").strip()
 
-        try:
-            if cookie:
-                saved.save(cookie)
+        if cookie:
+            try:
+                await asyncio.to_thread(saved.save, cookie)
                 self.client = await saved.open()
-            else:
-                info = saved.info()
-                if getattr(info, "exists", False) or getattr(info, "valid", False):
-                    self.client = await saved.open()
-                elif interactive:
-                    logger.info("No saved Spotify session found; launching browser login...")
-                    self.client = await browser_login(saved=saved)
-                else:
-                    logger.warning("No Spotify credentials available; running in offline mode")
-                    return False
-        except Exception as exc:
-            if interactive and not cookie:
-                logger.info("Saved session open failed (%s); launching browser login...", exc)
+            except Exception as exc:
+                logger.warning("Spotify authentication failed: %s", exc)
+                return False
+        else:
+            saved_for_login: SavedSession | None = saved
+            has_saved = False
+            try:
+                info = await asyncio.to_thread(saved.info)
+                has_saved = bool(
+                    getattr(info, "present", False)
+                    or getattr(info, "exists", False)
+                    or getattr(info, "valid", False)
+                )
+            except Exception as exc:
+                logger.warning("Saved session keyring unavailable (%s); skipping session lookup", exc)
+                saved_for_login = None
+
+            if has_saved:
                 try:
-                    self.client = await browser_login(saved=saved)
+                    self.client = await saved.open()
+                except Exception as exc:
+                    if not interactive:
+                        logger.warning("Spotify authentication failed: %s", exc)
+                        return False
+                    logger.info("Saved session open failed (%s); launching browser login...", exc)
+            elif not interactive:
+                logger.warning("No Spotify credentials available; running in offline mode")
+                return False
+            else:
+                logger.info("No saved Spotify session found; launching browser login...")
+
+            if self.client is None and interactive:
+                try:
+                    self.client = await _browser_login_with_fallback(saved_for_login)
                 except Exception as login_exc:
                     logger.warning("Spotify browser login unavailable: %s", login_exc)
                     if sys.stdin.isatty():
@@ -128,7 +210,7 @@ class SpotifyService:
                             pasted = ""
                         if pasted:
                             try:
-                                saved.save(pasted)
+                                await asyncio.to_thread(saved.save, pasted)
                                 self.client = await saved.open()
                             except Exception as paste_exc:
                                 logger.warning("Failed to open pasted sp_dc session: %s", paste_exc)
@@ -137,9 +219,6 @@ class SpotifyService:
                             return False
                     else:
                         return False
-            else:
-                logger.warning("Spotify authentication failed: %s", exc)
-                return False
 
         try:
             self.player = Player(self.client)

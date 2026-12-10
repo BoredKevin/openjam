@@ -37,11 +37,18 @@ jobs:
         working-directory: server
         run: |
           pyinstaller --onefile --name openjam-windows-amd64 `
-          --add-binary "cloudflared.exe;." `
-          --collect-all spotapi `
-          --collect-all uvicorn `
-          --collect-submodules keyring `
-          entrypoint.py
+            --add-binary "cloudflared.exe;." `
+            --collect-all spotapi `
+            --collect-all playwright `
+            --collect-all uvicorn `
+            --collect-submodules keyring `
+            entrypoint.py
+
+      - name: Upload Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openjam-windows-amd64
+          path: server/dist/openjam-windows-amd64.exe
 
       - name: Upload Release Asset
         if: startsWith(github.ref, 'refs/tags/')
