@@ -337,6 +337,11 @@ class SpotifyService:
             raise RuntimeError("Spotify Connect player is not connected")
         await self.player.add_to_queue(track_uri)
 
+    async def remove_from_queue(self, track_uri: str) -> None:
+        if self.player is None:
+            raise RuntimeError("Spotify Connect player is not connected")
+        await self.player.remove_from_queue(track_uri)
+
     async def playback_action(self, action: str, value: int | None = None) -> None:
         if self.player is None:
             raise RuntimeError("Spotify Connect player is not connected")
@@ -369,8 +374,17 @@ class SpotifyService:
         title = getattr(track, "name", None) if track else None
         artist = getattr(track, "artist", None) if track else None
         image_url = getattr(track, "image_url", None) if track else None
-        duration_ms = int(getattr(pstate, "duration_ms", 0) or 0)
-        position_ms = int(getattr(pstate, "position", 0) or 0)
+        if isinstance(image_url, str) and image_url.startswith("spotify:image:"):
+            image_url = f"https://i.scdn.co/image/{image_url.split(':')[-1]}"
+        duration_ms = int(
+            getattr(pstate, "duration_ms", 0)
+            or (getattr(track, "duration_ms", 0) if track else 0)
+            or 0
+        )
+        raw_pos = getattr(pstate, "position_ms", None)
+        if raw_pos is None:
+            raw_pos = getattr(pstate, "position", 0)
+        position_ms = int(raw_pos or 0)
         is_playing = bool(getattr(pstate, "is_playing", False))
 
         np = self.state.nowPlaying
@@ -419,17 +433,21 @@ class SpotifyService:
     async def _state_loop(self) -> None:
         """Poll SpotAPI Connect player state every 2 seconds and broadcast diffs."""
         while True:
-            await asyncio.sleep(2.0)
-            if self.player is None:
-                continue
-            try:
-                pstate = await self.player.refresh()
+            if self.player is not None:
+                pstate = None
+                try:
+                    pstate = await self.player.refresh()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Player refresh failed (%s); using cached state", exc)
                 if pstate is None:
                     pstate = getattr(self.player, "state", None)
-                if pstate is None:
-                    continue
-                await self._process_player_state(pstate)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.debug("Player state poll error: %s", exc)
+                if pstate is not None:
+                    try:
+                        await self._process_player_state(pstate)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning("Player state processing error: %s", exc)
+            await asyncio.sleep(2.0)

@@ -383,6 +383,11 @@ def create_app(
                 detail="You can only remove tracks you added",
             )
         room_state.remove_queue_item(item_id)
+        if item.status == "dispatched" and spotify_svc.player is not None:
+            try:
+                await spotify_svc.remove_from_queue(item.trackUri)
+            except Exception as exc:
+                logger.warning("Failed to remove track %s from Spotify queue: %s", item.trackUri, exc)
         await broadcaster.broadcast("queue_updated", [i.to_dict() for i in room_state.queue])
         return {"ok": True}
 
