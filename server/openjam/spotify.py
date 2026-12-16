@@ -1,4 +1,4 @@
-"""Async SpotAPI wrapper for search, Connect playback control, and live state polling."""
+"""Async SpotAPI wrapper for search, Connect playback control, JIT queue feeding, and state polling."""
 
 from __future__ import annotations
 
@@ -19,8 +19,9 @@ from .state import QueueItem, RoomState
 
 logger = logging.getLogger("openjam.spotify")
 
-MAX_CONNECT_QUEUE_ITEMS = 50
+MAX_AUTOPLAY_PREVIEW_ITEMS = 10
 MAX_TRACK_META_CACHE = 500
+JIT_DISPATCH_WINDOW_MS = 15_000
 
 
 def _extract_attr(obj: Any, *keys: str, default: Any = None) -> Any:
@@ -165,13 +166,13 @@ async def _browser_login_with_fallback(saved: SavedSession | None) -> AsyncClien
 
 
 class SpotifyService:
-    """Manages SpotAPI authentication, track search, Connect commands, and state polling."""
+    """Manages SpotAPI authentication, track search, Connect commands, JIT feeder, and polling."""
 
     def __init__(
         self,
         state: RoomState,
         on_now_playing_change: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
-        on_queue_change: Callable[[list[dict[str, Any]]], Awaitable[None]] | None = None,
+        on_queue_change: Callable[[], Awaitable[None]] | None = None,
         on_device_change: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self.state = state
@@ -183,7 +184,6 @@ class SpotifyService:
         self._player_task: asyncio.Task[None] | None = None
         self._poll_task: asyncio.Task[None] | None = None
         self._track_meta_cache: dict[str, dict[str, Any]] = {}
-        self._tail_next_tracks: tuple[PlaybackTrack, ...] = ()
         self._refresh_event = asyncio.Event()
         self._state_lock = asyncio.Lock()
 
@@ -468,20 +468,72 @@ class SpotifyService:
             await self.player.remove_from_queue(track_uri)
         self.request_refresh()
 
-    async def set_queue(self, items: list[QueueItem]) -> None:
+    def _should_dispatch_jit(self, *, now_ms: int | None = None) -> bool:
+        """Return True if nowPlaying is idle or within the JIT lookahead window."""
+        np = self.state.nowPlaying
+        if not np.trackUri:
+            return True
+        if np.durationMs <= 0:
+            return False
+        current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+        elapsed = max(0, current_ms - np.updatedAt) if np.isPlaying else 0
+        effective_pos = np.positionMs + elapsed
+        remaining = np.durationMs - effective_pos
+        return remaining <= JIT_DISPATCH_WINDOW_MS
+
+    async def maybe_dispatch_next(
+        self,
+        *,
+        force: bool = False,
+        now_ms: int | None = None,
+    ) -> QueueItem | None:
+        """Dispatch at most one upcoming track to Spotify Connect just in time."""
         if self.player is None:
-            raise RuntimeError("Spotify Connect player is not connected")
-        tracks = [
-            PlaybackTrack(
-                uri=item.trackUri,
-                uid=item.connectUid,
-                provider=item.provider or "queue",
-            )
-            for item in items
-        ]
-        tracks.extend(self._tail_next_tracks)
-        await self.player.set_queue(tracks)
-        self.request_refresh()
+            return None
+        candidate = self.state.next_dispatchable_item()
+        if candidate is None:
+            return None
+        if not force and not self._should_dispatch_jit(now_ms=now_ms):
+            return None
+
+        try:
+            await self.player.add_to_queue(candidate.trackUri)
+        except Exception as exc:
+            logger.warning("JIT dispatch failed for %s: %s", candidate.trackUri, exc)
+            return None
+
+        locked = self.state.mark_item_locked(candidate.id)
+        if locked is not None and self.on_queue_change is not None:
+            await self.on_queue_change()
+        return locked
+
+    async def resume_from_handoff(
+        self,
+        track_uri: str | None,
+        position_ms: int,
+        is_playing: bool,
+    ) -> bool:
+        """Attempt to resume room playback on the new host's Spotify Connect device."""
+        if self.player is None or not track_uri:
+            return False
+        try:
+            play_fn = getattr(self.player, "play", None)
+            if callable(play_fn):
+                await play_fn(track_uri)
+            else:
+                await self.player.add_to_queue(track_uri)
+                await self.player.next()
+            if position_ms > 1000:
+                with contextlib.suppress(Exception):
+                    await self.player.seek(int(position_ms))
+            if not is_playing:
+                with contextlib.suppress(Exception):
+                    await self.player.pause()
+            self.request_refresh()
+            return True
+        except Exception as exc:
+            logger.warning("Could not auto-resume handoff playback (%s): %s", track_uri, exc)
+            return False
 
     def request_refresh(self) -> None:
         self._refresh_event.set()
@@ -497,6 +549,8 @@ class SpotifyService:
         elif action == "pause":
             await self.player.pause()
         elif action == "next":
+            # Ensure OpenJam's next track is dispatched JIT before skipping.
+            await self.maybe_dispatch_next(force=True)
             await self.player.next()
         elif action == "prev":
             await self.player.previous()
@@ -515,7 +569,7 @@ class SpotifyService:
             raise ValueError(f"Unsupported playback action: {action}")
 
     async def _process_player_state(self, pstate: Any, *, now_ms: int | None = None) -> None:
-        """Compare polled player state against expected interpolated state and broadcast diffs."""
+        """Compare polled player state against expected interpolated state and run JIT feeder."""
         async with self._state_lock:
             track = getattr(pstate, "track", None)
             raw_uri = getattr(track, "uri", None) if track else None
@@ -539,8 +593,7 @@ class SpotifyService:
             if has_next_tracks:
                 raw_next = getattr(pstate, "next_tracks", None) or ()
                 playable_next = [t for t in raw_next if _is_playable_uri(getattr(t, "uri", None))]
-                visible_next = playable_next[:MAX_CONNECT_QUEUE_ITEMS]
-                self._tail_next_tracks = tuple(playable_next[MAX_CONNECT_QUEUE_ITEMS:])
+                visible_next = playable_next[:MAX_AUTOPLAY_PREVIEW_ITEMS]
 
             uris_to_resolve: list[str] = []
             if track_uri and (not title or not artist or not image_url or not duration_ms):
@@ -604,40 +657,44 @@ class SpotifyService:
             np.isPlaying = is_playing
             np.updatedAt = current_ms
 
+            # Capture Spotify's read-only upcoming context tracks without mutating RoomState.queue.
             if has_next_tracks:
-                connect_entries: list[dict[str, Any]] = []
+                preview_entries: list[dict[str, Any]] = []
+                locked = self.state.locked_item()
                 for item in visible_next:
                     item_uri = str(getattr(item, "uri", "") or "")
+                    item_uid = getattr(item, "uid", None)
+                    if locked and locked.trackUri == item_uri and item_uid and not locked.connectUid:
+                        locked.connectUid = str(item_uid)
                     cached_item = meta_cache.get(item_uri, {})
-                    item_title = getattr(item, "name", "") or cached_item.get("title") or ""
-                    item_artist = getattr(item, "artist", "") or cached_item.get("artist") or ""
-                    item_art = (
-                        _normalize_image_url(getattr(item, "image_url", None))
-                        or cached_item.get("albumArtUrl")
-                        or ""
-                    )
-                    item_duration = int(
-                        getattr(item, "duration_ms", 0) or cached_item.get("durationMs") or 0
-                    )
-                    connect_entries.append(
+                    preview_entries.append(
                         {
                             "trackUri": item_uri,
-                            "uid": getattr(item, "uid", None),
                             "provider": getattr(item, "provider", None),
-                            "title": item_title,
-                            "artist": item_artist,
-                            "albumArtUrl": item_art,
-                            "durationMs": item_duration,
-                            "isExplicit": bool(cached_item.get("isExplicit", False)),
+                            "title": getattr(item, "name", "") or cached_item.get("title") or "",
+                            "artist": getattr(item, "artist", "") or cached_item.get("artist") or "",
+                            "albumArtUrl": (
+                                _normalize_image_url(getattr(item, "image_url", None))
+                                or cached_item.get("albumArtUrl")
+                                or ""
+                            ),
+                            "durationMs": int(
+                                getattr(item, "duration_ms", 0) or cached_item.get("durationMs") or 0
+                            ),
                         }
                     )
-                if self.state.sync_connect_queue(connect_entries):
+                if self.state.sync_autoplay_preview(preview_entries):
                     queue_changed = True
+
+            # JIT feeder: dispatch the single next OpenJam track when approaching end of current track.
+            dispatched = await self.maybe_dispatch_next(force=False, now_ms=current_ms)
+            if dispatched is not None:
+                queue_changed = False  # maybe_dispatch_next already emitted on_queue_change
 
             device_changed = self._sync_devices_from_player()
 
             if queue_changed and self.on_queue_change is not None:
-                await self.on_queue_change([i.to_dict() for i in self.state.queue])
+                await self.on_queue_change()
 
             if device_changed and self.on_device_change is not None:
                 await self.on_device_change(

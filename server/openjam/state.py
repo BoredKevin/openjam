@@ -1,4 +1,4 @@
-"""In-memory room state, permissions, queue, and vote-to-skip logic for OpenJam."""
+"""In-memory authoritative room state, queue, permissions, and handoff state for OpenJam."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 Role = Literal["host", "cohost", "guest"]
 SkipMode = Literal["vote", "none", "anyone"]
-QueueStatus = Literal["pending_approval", "queued", "dispatched"]
+QueueStatus = Literal["pending_approval", "queued", "locked"]
 QueueSource = Literal["openjam", "connect"]
 SPOTIFY_QUEUE_ACTOR = "__spotify__"
 
@@ -29,12 +29,24 @@ AVATAR_COLORS = (
     "#FF2D55",
 )
 
+PIN_MAX_ATTEMPTS = 5
+PIN_LOCKOUT_SEC = 300
+DEFAULT_HANDOFF_TTL_SEC = 300
+
 
 def _generate_pin() -> str:
     env_pin = os.environ.get("OPENJAM_HOST_PIN", "").strip()
     if env_pin:
         return env_pin
     return f"{secrets.randbelow(10000):04d}"
+
+
+def _normalize_status(raw: str | None) -> QueueStatus:
+    if raw == "pending_approval":
+        return "pending_approval"
+    if raw in ("locked", "dispatched"):
+        return "locked"
+    return "queued"
 
 
 @dataclass
@@ -44,8 +56,10 @@ class Permissions:
     allowGuestSkip: SkipMode = "vote"
     voteSkipRatio: float = 0.5
     allowGuestReorder: bool = False
+    allowGuestDeleteOwn: bool = True
     allowGuestVolume: bool = False
     blockExplicit: bool = False
+    allowDuplicateTracks: bool = False
     maxQueuedPerGuest: int = 5
 
     def to_dict(self) -> dict[str, Any]:
@@ -55,10 +69,27 @@ class Permissions:
             "allowGuestSkip": self.allowGuestSkip,
             "voteSkipRatio": self.voteSkipRatio,
             "allowGuestReorder": self.allowGuestReorder,
+            "allowGuestDeleteOwn": self.allowGuestDeleteOwn,
             "allowGuestVolume": self.allowGuestVolume,
             "blockExplicit": self.blockExplicit,
+            "allowDuplicateTracks": self.allowDuplicateTracks,
             "maxQueuedPerGuest": self.maxQueuedPerGuest,
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Permissions:
+        return cls(
+            allowGuestQueue=bool(data.get("allowGuestQueue", True)),
+            requireApproval=bool(data.get("requireApproval", False)),
+            allowGuestSkip=data.get("allowGuestSkip", "vote"),
+            voteSkipRatio=float(data.get("voteSkipRatio", 0.5)),
+            allowGuestReorder=bool(data.get("allowGuestReorder", False)),
+            allowGuestDeleteOwn=bool(data.get("allowGuestDeleteOwn", True)),
+            allowGuestVolume=bool(data.get("allowGuestVolume", False)),
+            blockExplicit=bool(data.get("blockExplicit", False)),
+            allowDuplicateTracks=bool(data.get("allowDuplicateTracks", False)),
+            maxQueuedPerGuest=int(data.get("maxQueuedPerGuest", 5)),
+        )
 
 
 @dataclass
@@ -68,6 +99,7 @@ class Member:
     avatarColor: str
     role: Role = "guest"
     isBanned: bool = False
+    isMuted: bool = False
     lastSeenAt: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict[str, Any]:
@@ -77,8 +109,21 @@ class Member:
             "avatarColor": self.avatarColor,
             "role": self.role,
             "isBanned": self.isBanned,
+            "isMuted": self.isMuted,
             "lastSeenAt": self.lastSeenAt,
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Member:
+        return cls(
+            memberId=str(data["memberId"]),
+            displayName=str(data.get("displayName") or "Guest"),
+            avatarColor=str(data.get("avatarColor") or "#007AFF"),
+            role=data.get("role", "guest"),
+            isBanned=bool(data.get("isBanned", False)),
+            isMuted=bool(data.get("isMuted", False)),
+            lastSeenAt=float(data.get("lastSeenAt", time.time())),
+        )
 
 
 @dataclass
@@ -96,6 +141,9 @@ class QueueItem:
     source: QueueSource = "openjam"
     provider: str | None = None
     connectUid: str | None = None
+    addedAt: float = field(default_factory=time.time)
+    approvedBy: str | None = None
+    updatedBy: str | None = None
     dispatchedAt: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -112,7 +160,32 @@ class QueueItem:
             "skipVotes": list(self.skipVotes),
             "source": self.source,
             "provider": self.provider,
+            "addedAt": self.addedAt,
+            "approvedBy": self.approvedBy,
+            "updatedBy": self.updatedBy,
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> QueueItem:
+        return cls(
+            id=str(data["id"]),
+            trackUri=str(data["trackUri"]),
+            title=str(data.get("title") or ""),
+            artist=str(data.get("artist") or ""),
+            albumArtUrl=str(data.get("albumArtUrl") or ""),
+            durationMs=int(data.get("durationMs") or 0),
+            isExplicit=bool(data.get("isExplicit", False)),
+            addedBy=str(data.get("addedBy") or ""),
+            status=_normalize_status(data.get("status")),
+            skipVotes=list(data.get("skipVotes") or []),
+            source=data.get("source", "openjam"),
+            provider=data.get("provider"),
+            connectUid=data.get("connectUid"),
+            addedAt=float(data.get("addedAt", time.time())),
+            approvedBy=data.get("approvedBy"),
+            updatedBy=data.get("updatedBy"),
+            dispatchedAt=data.get("dispatchedAt"),
+        )
 
 
 @dataclass
@@ -145,26 +218,60 @@ class NowPlaying:
             "updatedAt": self.updatedAt,
         }
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> NowPlaying:
+        return cls(
+            trackUri=data.get("trackUri"),
+            title=data.get("title"),
+            artist=data.get("artist"),
+            albumArtUrl=data.get("albumArtUrl"),
+            durationMs=int(data.get("durationMs") or 0),
+            positionMs=int(data.get("positionMs") or 0),
+            isPlaying=bool(data.get("isPlaying", False)),
+            volumePercent=int(data.get("volumePercent", 100)),
+            skipVotes=list(data.get("skipVotes") or []),
+            updatedAt=int(data.get("updatedAt") or int(time.time() * 1000)),
+        )
 
-PIN_MAX_ATTEMPTS = 5
-PIN_LOCKOUT_SEC = 300
+
+@dataclass
+class HandoffSession:
+    token: str
+    createdBy: str
+    createdAt: float
+    expiresAt: float
+    exported: bool = False
+    completed: bool = False
+    newTunnelUrl: str | None = None
+
+    def is_expired(self, now: float | None = None) -> bool:
+        current = time.time() if now is None else now
+        return current >= self.expiresAt
 
 
 class RoomState:
-    """Thread/async-safe in-memory state for a single OpenJam room."""
+    """In-memory authoritative state for a single OpenJam room."""
 
     def __init__(self, room_name: str = "OpenJam Room") -> None:
         self.roomName: str = room_name
         self.roomCode: str | None = None
         self.hostPin: str = _generate_pin()
         self._tokenSecret: bytes = secrets.token_bytes(32)
+        self.brokerRevokeToken: str | None = None
         self.activeDeviceId: str | None = None
         self.activeDeviceName: str | None = None
         self.nowPlaying: NowPlaying = NowPlaying()
         self.permissions: Permissions = Permissions()
         self.members: dict[str, Member] = {}
         self.queue: list[QueueItem] = []
+        self.queueRevision: int = 0
+        self.autoplayPreview: list[dict[str, Any]] = []
+        self.handoff: HandoffSession | None = None
         self._pinFailures: dict[str, tuple[int, float]] = {}
+
+    def _bump_queue_revision(self) -> int:
+        self.queueRevision += 1
+        return self.queueRevision
 
     def sign_token(self, member_id: str) -> str:
         payload = member_id.encode("utf-8")
@@ -228,15 +335,24 @@ class RoomState:
     def clear_pin_failures(self, client_ip: str) -> None:
         self._pinFailures.pop(client_ip, None)
 
-    def mark_track_started(self, track_uri: str | None) -> bool:
-        """Pop the first matching dispatched item when playback moves to track_uri."""
-        if not track_uri:
-            return False
-        for idx, item in enumerate(self.queue):
-            if item.status == "dispatched" and item.trackUri == track_uri:
-                self.queue.pop(idx)
-                return True
-        return False
+    def current_host(self) -> Member | None:
+        for member in self.members.values():
+            if member.role == "host" and not member.isBanned:
+                return member
+        return None
+
+    def _demote_existing_hosts(
+        self,
+        *,
+        exclude_member_id: str | None = None,
+        demote_to: Literal["cohost", "guest"] = "cohost",
+    ) -> list[Member]:
+        demoted: list[Member] = []
+        for member in self.members.values():
+            if member.role == "host" and member.memberId != exclude_member_id:
+                member.role = demote_to
+                demoted.append(member)
+        return demoted
 
     def verify_host_pin(self, pin: str, member_id: str | None = None) -> tuple[Member, str] | None:
         if not hmac.compare_digest(pin.strip(), self.hostPin):
@@ -245,9 +361,12 @@ class RoomState:
             member = self.members[member_id]
             if member.isBanned:
                 return None
+            self._demote_existing_hosts(exclude_member_id=member.memberId, demote_to="cohost")
             member.role = "host"
+            member.isMuted = False
             member.lastSeenAt = time.time()
         else:
+            self._demote_existing_hosts(demote_to="cohost")
             new_id = secrets.token_urlsafe(9)
             member = Member(
                 memberId=new_id,
@@ -258,6 +377,26 @@ class RoomState:
             self.members[new_id] = member
         return member, self.sign_token(member.memberId)
 
+    def transfer_host(
+        self,
+        actor: Member,
+        target_member_id: str,
+        *,
+        demote_self_to: Literal["cohost", "guest"] = "cohost",
+        rotate_pin: bool = False,
+    ) -> tuple[Member, Member, str] | None:
+        target = self.members.get(target_member_id)
+        if target is None or target.isBanned or target.memberId == actor.memberId:
+            return None
+        self._demote_existing_hosts(exclude_member_id=target.memberId, demote_to=demote_self_to)
+        actor.role = demote_self_to
+        target.role = "host"
+        target.isMuted = False
+        target.lastSeenAt = time.time()
+        if rotate_pin:
+            self.hostPin = f"{secrets.randbelow(10000):04d}"
+        return target, actor, self.hostPin
+
     def is_privileged(self, member: Member) -> bool:
         return member.role in ("host", "cohost")
 
@@ -265,24 +404,39 @@ class RoomState:
         return sum(1 for m in self.members.values() if not m.isBanned)
 
     def guest_queued_count(self, member_id: str) -> int:
+        """Count all active tracks (pending, queued, and JIT-locked) owned by member_id."""
         return sum(
             1
             for item in self.queue
-            if item.addedBy == member_id and item.status in ("pending_approval", "queued")
+            if item.addedBy == member_id
+            and item.status in ("pending_approval", "queued", "locked")
         )
 
-    def can_enqueue(self, member: Member, is_explicit: bool) -> str | None:
-        """Return an error reason if member cannot enqueue, or None if allowed."""
-        if member.isBanned:
-            return "You are banned from this room"
-        if not self.is_privileged(member):
-            if not self.permissions.allowGuestQueue:
-                return "Guest queueing is disabled"
-            if self.permissions.blockExplicit and is_explicit:
-                return "Explicit tracks are blocked in this room"
-            if self.guest_queued_count(member.memberId) >= self.permissions.maxQueuedPerGuest:
-                return f"Queue limit reached (max {self.permissions.maxQueuedPerGuest} tracks per guest)"
+    def has_duplicate_track(self, track_uri: str) -> bool:
+        if self.nowPlaying.trackUri and self.nowPlaying.trackUri == track_uri:
+            return True
+        return any(item.trackUri == track_uri for item in self.queue)
+
+    def locked_item(self) -> QueueItem | None:
+        for item in self.queue:
+            if item.status == "locked":
+                return item
         return None
+
+    def next_dispatchable_item(self) -> QueueItem | None:
+        if self.locked_item() is not None:
+            return None
+        for item in self.queue:
+            if item.status == "queued":
+                return item
+        return None
+
+    def _normalize_queue_order(self) -> None:
+        """Maintain invariant: [locked...] + [queued...] + [pending_approval...]."""
+        locked = [i for i in self.queue if i.status == "locked"]
+        queued = [i for i in self.queue if i.status == "queued"]
+        pending = [i for i in self.queue if i.status == "pending_approval"]
+        self.queue = locked + queued + pending
 
     def add_to_queue(
         self,
@@ -310,8 +464,11 @@ class RoomState:
             isExplicit=is_explicit,
             addedBy=member.memberId,
             status=status,
+            approvedBy=member.memberId if status == "queued" and self.is_privileged(member) else None,
         )
         self.queue.append(item)
+        self._normalize_queue_order()
+        self._bump_queue_revision()
         return item
 
     def get_queue_item(self, item_id: str) -> QueueItem | None:
@@ -320,114 +477,172 @@ class RoomState:
                 return item
         return None
 
-    def remove_queue_item(self, item_id: str) -> bool:
+    def approve_queue_item(self, item_id: str, actor_id: str) -> QueueItem | None:
+        item = self.get_queue_item(item_id)
+        if item is None:
+            return None
+        if item.status == "pending_approval":
+            item.status = "queued"
+            item.approvedBy = actor_id
+            item.updatedBy = actor_id
+            self._normalize_queue_order()
+            self._bump_queue_revision()
+        return item
+
+    def mark_item_locked(self, item_id: str, *, now: float | None = None) -> QueueItem | None:
+        item = self.get_queue_item(item_id)
+        if item is None or item.status != "queued":
+            return None
+        item.status = "locked"
+        item.dispatchedAt = time.time() if now is None else now
+        self._normalize_queue_order()
+        self._bump_queue_revision()
+        return item
+
+    def remove_queue_item(self, item_id: str) -> QueueItem | None:
         for idx, item in enumerate(self.queue):
             if item.id == item_id:
-                self.queue.pop(idx)
-                return True
-        return False
+                removed = self.queue.pop(idx)
+                self._bump_queue_revision()
+                return removed
+        return None
 
-    def reorder_queue(self, ordered_ids: list[str]) -> bool:
-        by_id = {item.id: item for item in self.queue}
-        if set(ordered_ids) != set(by_id.keys()) or len(ordered_ids) != len(self.queue):
-            return False
-        self.queue = [by_id[item_id] for item_id in ordered_ids]
-        return True
+    def clear_queue(self, *, include_pending: bool = False) -> int:
+        kept: list[QueueItem] = []
+        removed = 0
+        for item in self.queue:
+            if item.status == "locked":
+                kept.append(item)
+            elif item.status == "pending_approval" and not include_pending:
+                kept.append(item)
+            else:
+                removed += 1
+        if removed > 0:
+            self.queue = kept
+            self._bump_queue_revision()
+        return removed
 
-    def sync_connect_queue(
+    def move_queue_item(
         self,
-        connect_entries: list[dict[str, Any]],
+        item_id: str,
+        target_index: int,
         *,
-        now: float | None = None,
-    ) -> bool:
-        """Reconcile RoomState.queue with Spotify Connect's live next_tracks."""
-        current_time = time.time() if now is None else now
-        previous_serialized = [item.to_dict() for item in self.queue]
+        actor_id: str | None = None,
+    ) -> QueueItem | None:
+        """Move a queued item to target_index within the unlocked queued segment."""
+        locked = [i for i in self.queue if i.status == "locked"]
+        queued = [i for i in self.queue if i.status == "queued"]
+        pending = [i for i in self.queue if i.status == "pending_approval"]
 
-        pending_items = [item for item in self.queue if item.status == "pending_approval"]
-        queued_items = [item for item in self.queue if item.status == "queued"]
-        dispatched_pool = [item for item in self.queue if item.status == "dispatched"]
-        used_indices: set[int] = set()
-
-        def _claim_match(uid: str | None, track_uri: str) -> QueueItem | None:
-            if uid:
-                for idx, candidate in enumerate(dispatched_pool):
-                    if idx not in used_indices and candidate.connectUid == uid:
-                        used_indices.add(idx)
-                        return candidate
-            for idx, candidate in enumerate(dispatched_pool):
-                if idx not in used_indices and candidate.trackUri == track_uri:
-                    used_indices.add(idx)
-                    return candidate
+        src_idx = next((idx for idx, i in enumerate(queued) if i.id == item_id), None)
+        if src_idx is None:
             return None
 
-        reconciled: list[QueueItem] = []
-        seen_ids: set[str] = set()
+        item = queued.pop(src_idx)
+        clamped = max(0, min(len(queued), target_index))
+        queued.insert(clamped, item)
+        item.updatedBy = actor_id
+        self.queue = locked + queued + pending
+        self._bump_queue_revision()
+        return item
 
-        for idx, entry in enumerate(connect_entries):
-            track_uri = str(entry.get("trackUri") or "")
-            if not track_uri:
+    def play_next_queue_item(self, item_id: str, *, actor_id: str | None = None) -> QueueItem | None:
+        return self.move_queue_item(item_id, 0, actor_id=actor_id)
+
+    def reorder_queue(
+        self,
+        ordered_ids: list[str],
+        *,
+        expected_revision: int | None = None,
+        actor_id: str | None = None,
+    ) -> tuple[bool, str | None]:
+        """Reorder unlocked queued items with optional optimistic revision checking."""
+        if expected_revision is not None and expected_revision != self.queueRevision:
+            return False, "revision_conflict"
+
+        locked = [i for i in self.queue if i.status == "locked"]
+        queued = [i for i in self.queue if i.status == "queued"]
+        pending = [i for i in self.queue if i.status == "pending_approval"]
+
+        locked_ids = [i.id for i in locked]
+        queued_by_id = {i.id: i for i in queued}
+        pending_ids = {i.id for i in pending}
+
+        # Filter out pending IDs if the client included them, and ensure locked items stay pinned first.
+        non_pending = [item_id for item_id in ordered_ids if item_id not in pending_ids]
+
+        if locked_ids:
+            if non_pending[: len(locked_ids)] == locked_ids:
+                candidate_queued_ids = non_pending[len(locked_ids) :]
+            elif all(lid not in non_pending for lid in locked_ids):
+                candidate_queued_ids = non_pending
+            else:
+                return False, "locked_item_cannot_move"
+        else:
+            candidate_queued_ids = non_pending
+
+        if len(candidate_queued_ids) != len(queued) or set(candidate_queued_ids) != set(
+            queued_by_id.keys()
+        ):
+            return False, "id_mismatch"
+
+        reordered_queued = [queued_by_id[item_id] for item_id in candidate_queued_ids]
+        if actor_id:
+            for old_item, new_item in zip(queued, reordered_queued):
+                if old_item.id != new_item.id:
+                    new_item.updatedBy = actor_id
+
+        self.queue = locked + reordered_queued + pending
+        self._bump_queue_revision()
+        return True, None
+
+    def mark_track_started(self, track_uri: str | None) -> bool:
+        """Pop the locked item (or head queued item) when playback advances to track_uri."""
+        if not track_uri:
+            return False
+        for idx, item in enumerate(self.queue):
+            if item.status == "locked" and item.trackUri == track_uri:
+                self.queue.pop(idx)
+                self._bump_queue_revision()
+                return True
+        # Also pop head queued item if host manually skipped straight into it.
+        for idx, item in enumerate(self.queue):
+            if item.status == "queued":
+                if item.trackUri == track_uri:
+                    self.queue.pop(idx)
+                    self._bump_queue_revision()
+                    return True
+                break
+        return False
+
+    def sync_autoplay_preview(self, entries: list[dict[str, Any]]) -> bool:
+        """Store Spotify's read-only upcoming context tracks without mutating RoomState.queue."""
+        normalized: list[dict[str, Any]] = []
+        locked = self.locked_item()
+        for entry in entries[:10]:
+            uri = str(entry.get("trackUri") or "")
+            if not uri:
                 continue
-            uid = entry.get("uid")
-            uid_str = str(uid) if uid else None
-            provider = entry.get("provider")
-            provider_str = str(provider) if provider else None
-
-            matched = _claim_match(uid_str, track_uri)
-            if matched is not None:
-                matched.connectUid = uid_str
-                matched.provider = provider_str
-                if not matched.title and entry.get("title"):
-                    matched.title = str(entry["title"])
-                if not matched.artist and entry.get("artist"):
-                    matched.artist = str(entry["artist"])
-                if not matched.albumArtUrl and entry.get("albumArtUrl"):
-                    matched.albumArtUrl = str(entry["albumArtUrl"])
-                if not matched.durationMs and entry.get("durationMs"):
-                    matched.durationMs = int(entry["durationMs"])
-                if not matched.isExplicit and entry.get("isExplicit"):
-                    matched.isExplicit = bool(entry["isExplicit"])
-                seen_ids.add(matched.id)
-                reconciled.append(matched)
+            # Don't duplicate the currently JIT-locked OpenJam track in the autoplay preview.
+            if locked and locked.trackUri == uri:
                 continue
-
-            base_id = f"connect:{uid_str}" if uid_str else f"connect:{idx}:{track_uri}"
-            item_id = base_id if base_id not in seen_ids else f"{base_id}:{idx}"
-            seen_ids.add(item_id)
-            reconciled.append(
-                QueueItem(
-                    id=item_id,
-                    trackUri=track_uri,
-                    title=str(entry.get("title") or ""),
-                    artist=str(entry.get("artist") or ""),
-                    albumArtUrl=str(entry.get("albumArtUrl") or ""),
-                    durationMs=int(entry.get("durationMs") or 0),
-                    isExplicit=bool(entry.get("isExplicit", False)),
-                    addedBy=SPOTIFY_QUEUE_ACTOR,
-                    status="dispatched",
-                    source="connect",
-                    provider=provider_str,
-                    connectUid=uid_str,
-                )
+            normalized.append(
+                {
+                    "trackUri": uri,
+                    "title": str(entry.get("title") or ""),
+                    "artist": str(entry.get("artist") or ""),
+                    "albumArtUrl": str(entry.get("albumArtUrl") or ""),
+                    "durationMs": int(entry.get("durationMs") or 0),
+                    "provider": entry.get("provider"),
+                }
             )
-
-        # Keep recently dispatched OpenJam tracks briefly until Connect echoes them.
-        for idx, candidate in enumerate(dispatched_pool):
-            if idx in used_indices or candidate.source != "openjam":
-                continue
-            if candidate.trackUri == self.nowPlaying.trackUri:
-                continue
-            if candidate.dispatchedAt is not None and (current_time - candidate.dispatchedAt) < 6.0:
-                reconciled.append(candidate)
-
-        self.queue = reconciled + queued_items + pending_items
-        return [item.to_dict() for item in self.queue] != previous_serialized
+        if normalized == self.autoplayPreview:
+            return False
+        self.autoplayPreview = normalized
+        return True
 
     def register_skip_vote(self, member: Member) -> tuple[bool, int, int]:
-        """Register a skip vote for the currently playing track.
-
-        Returns (should_skip, current_votes, required_votes).
-        """
+        """Register a skip vote for the currently playing track."""
         votes = self.nowPlaying.skipVotes
         if member.memberId not in votes:
             votes.append(member.memberId)
@@ -439,14 +654,137 @@ class RoomState:
         required = max(1, int((active * self.permissions.voteSkipRatio) + 0.9999))
         return len(votes) >= required, len(votes), required
 
-    def snapshot(self) -> dict[str, Any]:
+    def visible_queue_for(self, member: Member | None) -> list[dict[str, Any]]:
+        """Return queue items visible to member (pending items visible to privileged or requester)."""
+        result: list[dict[str, Any]] = []
+        privileged = member is not None and self.is_privileged(member)
+        for item in self.queue:
+            if item.status == "pending_approval":
+                if member is None or privileged or item.addedBy == member.memberId:
+                    result.append(item.to_dict())
+            else:
+                result.append(item.to_dict())
+        return result
+
+    def queue_payload(self, member: Member | None = None) -> dict[str, Any]:
+        locked = self.locked_item()
+        return {
+            "revision": self.queueRevision,
+            "items": self.visible_queue_for(member),
+            "lockedItemId": locked.id if locked else None,
+            "autoplayPreview": list(self.autoplayPreview),
+        }
+
+    def init_handoff(
+        self,
+        actor: Member,
+        *,
+        ttl_sec: int = DEFAULT_HANDOFF_TTL_SEC,
+        now: float | None = None,
+    ) -> HandoffSession:
+        current = time.time() if now is None else now
+        session = HandoffSession(
+            token=secrets.token_urlsafe(24),
+            createdBy=actor.memberId,
+            createdAt=current,
+            expiresAt=current + max(30, ttl_sec),
+        )
+        self.handoff = session
+        return session
+
+    def verify_handoff_token(self, token: str, *, now: float | None = None) -> bool:
+        if self.handoff is None or not token:
+            return False
+        if self.handoff.completed or self.handoff.is_expired(now=now):
+            return False
+        return hmac.compare_digest(token.strip(), self.handoff.token)
+
+    def export_handoff_bundle(
+        self,
+        handoff_token: str,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        if not self.verify_handoff_token(handoff_token, now=now):
+            return None
+        assert self.handoff is not None
+        self.handoff.exported = True
+        return {
+            "version": 1,
+            "roomName": self.roomName,
+            "roomCode": self.roomCode,
+            "hostPin": self.hostPin,
+            "tokenSecretHex": self._tokenSecret.hex(),
+            "brokerRevokeToken": self.brokerRevokeToken,
+            "permissions": self.permissions.to_dict(),
+            "members": [m.to_dict() for m in self.members.values()],
+            "queue": [i.to_dict() for i in self.queue],
+            "queueRevision": self.queueRevision,
+            "nowPlaying": self.nowPlaying.to_dict(),
+            "autoplayPreview": list(self.autoplayPreview),
+        }
+
+    def complete_handoff(
+        self,
+        handoff_token: str,
+        new_tunnel_url: str,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        if not self.verify_handoff_token(handoff_token, now=now):
+            return False
+        assert self.handoff is not None
+        self.handoff.completed = True
+        self.handoff.newTunnelUrl = new_tunnel_url
+        return True
+
+    @classmethod
+    def from_handoff_bundle(cls, bundle: dict[str, Any]) -> RoomState:
+        state = cls(room_name=str(bundle.get("roomName") or "OpenJam Room"))
+        state.roomCode = bundle.get("roomCode")
+        if bundle.get("hostPin"):
+            state.hostPin = str(bundle["hostPin"])
+        secret_hex = bundle.get("tokenSecretHex")
+        if isinstance(secret_hex, str) and secret_hex:
+            state._tokenSecret = bytes.fromhex(secret_hex)
+        state.brokerRevokeToken = bundle.get("brokerRevokeToken")
+        if isinstance(bundle.get("permissions"), dict):
+            state.permissions = Permissions.from_dict(bundle["permissions"])
+        state.members = {}
+        for raw_member in bundle.get("members") or []:
+            if isinstance(raw_member, dict) and raw_member.get("memberId"):
+                member = Member.from_dict(raw_member)
+                state.members[member.memberId] = member
+        state.queue = []
+        for raw_item in bundle.get("queue") or []:
+            if isinstance(raw_item, dict) and raw_item.get("id") and raw_item.get("trackUri"):
+                item = QueueItem.from_dict(raw_item)
+                # Reset previously locked items to queued so the new host's JIT feeder dispatches cleanly.
+                if item.status == "locked":
+                    item.status = "queued"
+                    item.dispatchedAt = None
+                state.queue.append(item)
+        state._normalize_queue_order()
+        state.queueRevision = int(bundle.get("queueRevision") or 0)
+        if isinstance(bundle.get("nowPlaying"), dict):
+            state.nowPlaying = NowPlaying.from_dict(bundle["nowPlaying"])
+        state.autoplayPreview = list(bundle.get("autoplayPreview") or [])
+        return state
+
+    def snapshot(self, member: Member | None = None) -> dict[str, Any]:
+        host = self.current_host()
+        locked = self.locked_item()
         return {
             "roomName": self.roomName,
             "roomCode": self.roomCode,
+            "hostMemberId": host.memberId if host else None,
             "activeDeviceId": self.activeDeviceId,
             "activeDeviceName": self.activeDeviceName,
             "nowPlaying": self.nowPlaying.to_dict(),
             "permissions": self.permissions.to_dict(),
             "members": {mid: m.to_dict() for mid, m in self.members.items() if not m.isBanned},
-            "queue": [item.to_dict() for item in self.queue],
+            "queue": self.visible_queue_for(member),
+            "queueRevision": self.queueRevision,
+            "lockedItemId": locked.id if locked else None,
+            "autoplayPreview": list(self.autoplayPreview),
         }
