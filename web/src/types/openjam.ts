@@ -1,6 +1,6 @@
 export type Role = "host" | "cohost" | "guest";
 export type SkipMode = "vote" | "none" | "anyone";
-export type QueueStatus = "pending_approval" | "queued" | "dispatched";
+export type QueueStatus = "pending_approval" | "queued" | "locked" | "dispatched";
 
 export interface Permissions {
   allowGuestQueue: boolean;
@@ -8,8 +8,10 @@ export interface Permissions {
   allowGuestSkip: SkipMode;
   voteSkipRatio: number;
   allowGuestReorder: boolean;
+  allowGuestDeleteOwn: boolean;
   allowGuestVolume: boolean;
   blockExplicit: boolean;
+  allowDuplicateTracks: boolean;
   maxQueuedPerGuest: number;
 }
 
@@ -19,6 +21,7 @@ export interface Member {
   avatarColor: string;
   role: Role;
   isBanned: boolean;
+  isMuted?: boolean;
   lastSeenAt: number;
 }
 
@@ -35,6 +38,44 @@ export interface QueueItem {
   skipVotes: string[];
   source?: "openjam" | "connect";
   provider?: string | null;
+  addedAt?: number;
+  approvedBy?: string | null;
+  updatedBy?: string | null;
+}
+
+export interface AutoplayTrack {
+  trackUri: string;
+  title: string;
+  artist: string;
+  albumArtUrl: string;
+  durationMs: number;
+  provider?: string | null;
+}
+
+export interface QueuePayload {
+  revision: number;
+  items: QueueItem[];
+  lockedItemId: string | null;
+  autoplayPreview: AutoplayTrack[];
+}
+
+export interface HostTransferredPayload {
+  newHostId: string;
+  newHostName: string;
+  previousHostId: string;
+  previousHostRole: Role;
+}
+
+export interface HostMigratedPayload {
+  tunnelUrl: string;
+  roomCode: string | null;
+}
+
+export interface HandoffInitResponse {
+  handoffToken: string;
+  expiresAt: number;
+  roomCode: string | null;
+  cliCommand: string;
 }
 
 export interface NowPlaying {
@@ -76,12 +117,16 @@ export interface TrackResult {
 export interface RoomSnapshot {
   roomName: string;
   roomCode: string | null;
+  hostMemberId?: string | null;
   activeDeviceId: string | null;
   activeDeviceName: string | null;
   nowPlaying: NowPlaying;
   permissions: Permissions;
   members: Record<string, Member>;
   queue: QueueItem[];
+  queueRevision?: number;
+  lockedItemId?: string | null;
+  autoplayPreview?: AutoplayTrack[];
 }
 
 export interface StoredSession {

@@ -2,10 +2,14 @@ import type {
   ConnectionStatus,
   Device,
   DevicePayload,
+  HandoffInitResponse,
+  HostMigratedPayload,
+  HostTransferredPayload,
   Member,
   NowPlaying,
   Permissions,
   QueueItem,
+  QueuePayload,
   Role,
   RoomSnapshot,
   StoredSession,
@@ -18,9 +22,11 @@ const LOCAL_URL_REGEX = /^http:\/\/(127\.0\.0\.1|localhost):\d+$/;
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  body?: Record<string, unknown>;
+  constructor(message: string, status: number, body?: Record<string, unknown>) {
     super(message);
     this.status = status;
+    this.body = body;
   }
 }
 
@@ -79,7 +85,10 @@ export async function resolveRoomCode(code: string): Promise<string> {
     throw new ApiError(msg, res.status);
   }
   const data = (await res.json()) as { tunnelUrl?: string };
-  if (!data.tunnelUrl || (!TUNNEL_URL_REGEX.test(data.tunnelUrl) && !LOCAL_URL_REGEX.test(data.tunnelUrl))) {
+  if (
+    !data.tunnelUrl ||
+    (!TUNNEL_URL_REGEX.test(data.tunnelUrl) && !LOCAL_URL_REGEX.test(data.tunnelUrl))
+  ) {
     throw new ApiError("Invalid host endpoint", 502);
   }
   return data.tunnelUrl;
@@ -114,11 +123,31 @@ export function clearStoredSession(): void {
 export interface SSEHandlers {
   onSnapshot: (snapshot: RoomSnapshot) => void;
   onNowPlaying: (np: NowPlaying) => void;
-  onQueueUpdated: (queue: QueueItem[]) => void;
+  onQueueUpdated: (payload: QueuePayload) => void;
   onPermissionsUpdated: (perms: Permissions) => void;
   onMembersUpdated: (members: Record<string, Member>) => void;
   onDeviceUpdated: (device: DevicePayload) => void;
+  onHostTransferred?: (payload: HostTransferredPayload) => void;
+  onHostMigrated?: (payload: HostMigratedPayload) => void;
   onStatusChange: (status: ConnectionStatus) => void;
+}
+
+function normalizeQueueEvent(raw: unknown): QueuePayload {
+  if (Array.isArray(raw)) {
+    return {
+      revision: 0,
+      items: raw as QueueItem[],
+      lockedItemId: null,
+      autoplayPreview: [],
+    };
+  }
+  const obj = (raw || {}) as Partial<QueuePayload>;
+  return {
+    revision: typeof obj.revision === "number" ? obj.revision : 0,
+    items: Array.isArray(obj.items) ? obj.items : [],
+    lockedItemId: obj.lockedItemId ?? null,
+    autoplayPreview: Array.isArray(obj.autoplayPreview) ? obj.autoplayPreview : [],
+  };
 }
 
 export class HostClient {
@@ -155,13 +184,18 @@ export class HostClient {
 
     if (!res.ok) {
       let detail = `Request failed (${res.status})`;
+      let parsedBody: Record<string, unknown> | undefined;
       try {
-        const body = (await res.json()) as { detail?: string; error?: string };
-        detail = body.detail || body.error || detail;
+        const body = (await res.json()) as Record<string, unknown>;
+        parsedBody = body;
+        detail =
+          (typeof body.detail === "string" && body.detail) ||
+          (typeof body.error === "string" && body.error) ||
+          detail;
       } catch {
         // ignore
       }
-      throw new ApiError(detail, res.status);
+      throw new ApiError(detail, res.status, parsedBody);
     }
 
     return (await res.json()) as T;
@@ -171,8 +205,12 @@ export class HostClient {
     return this.request<RoomSnapshot>(
       "/api/snapshot",
       { method: "GET", cache: "no-store" },
-      false
+      true
     );
+  }
+
+  async getQueue(): Promise<QueuePayload> {
+    return this.request<QueuePayload>("/api/queue", { method: "GET", cache: "no-store" }, true);
   }
 
   async join(displayName: string): Promise<{
@@ -199,39 +237,88 @@ export class HostClient {
     );
   }
 
+  async transferHost(
+    targetMemberId: string,
+    options?: { demoteSelfTo?: "cohost" | "guest"; rotatePin?: boolean }
+  ): Promise<{
+    ok: boolean;
+    newHostId: string;
+    previousHostRole: Role;
+    pinRotated: boolean;
+    hostPin: string | null;
+    members: Record<string, Member>;
+  }> {
+    return this.request("/api/host/transfer", {
+      method: "POST",
+      body: JSON.stringify({
+        targetMemberId,
+        demoteSelfTo: options?.demoteSelfTo ?? "cohost",
+        rotatePin: options?.rotatePin ?? false,
+      }),
+    });
+  }
+
+  async initHandoff(): Promise<HandoffInitResponse> {
+    return this.request("/api/host/handoff/init", { method: "POST" });
+  }
+
   async search(query: string): Promise<TrackResult[]> {
     const encoded = encodeURIComponent(query);
     const data = await this.request<{ tracks: TrackResult[] }>(
       `/api/search?q=${encoded}`,
       { method: "GET" },
-      false
+      true
     );
     return data.tracks;
   }
 
-  async addToQueue(track: TrackResult): Promise<{ item: QueueItem }> {
+  async addToQueue(track: TrackResult): Promise<{ item: QueueItem; revision: number }> {
     return this.request("/api/queue", {
       method: "POST",
       body: JSON.stringify(track),
     });
   }
 
-  async approveQueueItem(itemId: string): Promise<{ item: QueueItem }> {
+  async approveQueueItem(itemId: string): Promise<{ item: QueueItem; revision: number }> {
     return this.request(`/api/queue/${encodeURIComponent(itemId)}/approve`, {
       method: "POST",
     });
   }
 
-  async removeQueueItem(itemId: string): Promise<{ ok: boolean }> {
+  async updateQueueItem(
+    itemId: string,
+    action: "move" | "play_next" | "approve" | "reject",
+    targetIndex?: number
+  ): Promise<{ item?: QueueItem; ok?: boolean; revision: number }> {
+    return this.request(`/api/queue/${encodeURIComponent(itemId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(
+        targetIndex !== undefined ? { action, targetIndex } : { action }
+      ),
+    });
+  }
+
+  async removeQueueItem(itemId: string): Promise<{ ok: boolean; revision: number }> {
     return this.request(`/api/queue/${encodeURIComponent(itemId)}`, {
       method: "DELETE",
     });
   }
 
-  async reorderQueue(orderedIds: string[]): Promise<{ queue: QueueItem[] }> {
+  async clearQueue(includePending = false): Promise<{ ok: boolean; removed: number; revision: number }> {
+    return this.request(`/api/queue?includePending=${includePending ? "true" : "false"}`, {
+      method: "DELETE",
+    });
+  }
+
+  async reorderQueue(
+    orderedIds: string[],
+    expectedRevision?: number
+  ): Promise<QueuePayload> {
     return this.request("/api/queue/reorder", {
       method: "PATCH",
-      body: JSON.stringify({ orderedIds }),
+      body: JSON.stringify(
+        expectedRevision !== undefined ? { orderedIds, expectedRevision } : { orderedIds }
+      ),
     });
   }
 
@@ -254,7 +341,7 @@ export class HostClient {
     activeDeviceName: string | null;
     devices: Device[];
   }> {
-    return this.request("/api/devices", { method: "GET" }, false);
+    return this.request("/api/devices", { method: "GET" }, true);
   }
 
   async selectDevice(deviceId: string): Promise<DevicePayload> {
@@ -274,7 +361,7 @@ export class HostClient {
 
   async manageMember(
     memberId: string,
-    action: "promote" | "demote" | "kick" | "ban"
+    action: "promote" | "demote" | "kick" | "ban" | "mute" | "unmute"
   ): Promise<{ ok: boolean; members: Record<string, Member> }> {
     return this.request(`/api/members/${encodeURIComponent(memberId)}/${action}`, {
       method: "POST",
@@ -289,6 +376,8 @@ export class HostClient {
     let retryTimer: number | null = null;
     let wsFailures = 0;
 
+    const tokenQuery = this.token ? `?token=${encodeURIComponent(this.token)}` : "";
+
     const dispatchEvent = (eventName: string, data: unknown) => {
       switch (eventName) {
         case "snapshot":
@@ -298,7 +387,7 @@ export class HostClient {
           handlers.onNowPlaying(data as NowPlaying);
           break;
         case "queue_updated":
-          handlers.onQueueUpdated(data as QueueItem[]);
+          handlers.onQueueUpdated(normalizeQueueEvent(data));
           break;
         case "permissions_updated":
           handlers.onPermissionsUpdated(data as Permissions);
@@ -308,6 +397,12 @@ export class HostClient {
           break;
         case "device_updated":
           handlers.onDeviceUpdated(data as DevicePayload);
+          break;
+        case "host_transferred":
+          handlers.onHostTransferred?.(data as HostTransferredPayload);
+          break;
+        case "host_migrated":
+          handlers.onHostMigrated?.(data as HostMigratedPayload);
           break;
         default:
           break;
@@ -327,7 +422,7 @@ export class HostClient {
     const connectSse = () => {
       if (closed) return;
       handlers.onStatusChange(retryMs > 1000 ? "reconnecting" : "connecting");
-      source = new EventSource(`${this.tunnelUrl}/api/events`);
+      source = new EventSource(`${this.tunnelUrl}/api/events${tokenQuery}`);
 
       source.onopen = () => {
         retryMs = 1000;
@@ -346,10 +441,16 @@ export class HostClient {
 
       bindJson<RoomSnapshot>("snapshot", handlers.onSnapshot);
       bindJson<NowPlaying>("now_playing", handlers.onNowPlaying);
-      bindJson<QueueItem[]>("queue_updated", handlers.onQueueUpdated);
+      bindJson<unknown>("queue_updated", (raw) =>
+        handlers.onQueueUpdated(normalizeQueueEvent(raw))
+      );
       bindJson<Permissions>("permissions_updated", handlers.onPermissionsUpdated);
       bindJson<Record<string, Member>>("members_updated", handlers.onMembersUpdated);
       bindJson<DevicePayload>("device_updated", handlers.onDeviceUpdated);
+      bindJson<HostTransferredPayload>("host_transferred", (d) =>
+        handlers.onHostTransferred?.(d)
+      );
+      bindJson<HostMigratedPayload>("host_migrated", (d) => handlers.onHostMigrated?.(d));
 
       source.onerror = () => {
         source?.close();
@@ -365,7 +466,7 @@ export class HostClient {
       let opened = false;
 
       try {
-        ws = new WebSocket(`${wsBase}/api/ws`);
+        ws = new WebSocket(`${wsBase}/api/ws${tokenQuery}`);
       } catch {
         connectSse();
         return;

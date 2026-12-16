@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  ArrowRightLeft,
   Ban,
   Check,
+  Copy,
   Crown,
   Lock,
   Minus,
@@ -11,10 +13,19 @@ import {
   Shield,
   Speaker,
   UserMinus,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { useT } from "../../i18n";
-import type { Device, Member, Permissions, Role, SkipMode } from "../../types/openjam";
+import type {
+  Device,
+  HandoffInitResponse,
+  Member,
+  Permissions,
+  Role,
+  SkipMode,
+} from "../../types/openjam";
 import { GlassButton, GlassCard } from "../glass/GlassCard";
 
 interface HostControlDrawerProps {
@@ -30,8 +41,10 @@ interface HostControlDrawerProps {
   onUpdatePermissions: (patch: Partial<Permissions>) => Promise<void>;
   onManageMember: (
     memberId: string,
-    action: "promote" | "demote" | "kick" | "ban"
+    action: "promote" | "demote" | "kick" | "ban" | "mute" | "unmute"
   ) => Promise<void>;
+  onTransferHost: (targetMemberId: string) => Promise<void>;
+  onInitHandoff: () => Promise<HandoffInitResponse | null>;
 }
 
 function ToggleRow({
@@ -77,6 +90,8 @@ export function HostControlDrawer({
   onSelectDevice,
   onUpdatePermissions,
   onManageMember,
+  onTransferHost,
+  onInitHandoff,
 }: HostControlDrawerProps) {
   const { t } = useT();
   const isPrivileged = role === "host" || role === "cohost";
@@ -86,6 +101,10 @@ export function HostControlDrawer({
   const [verifying, setVerifying] = useState(false);
   const [devices, setDevices] = useState<Device[]>([]);
   const [loadingDevices, setLoadingDevices] = useState(false);
+  const [confirmTransferId, setConfirmTransferId] = useState<string | null>(null);
+  const [handoff, setHandoff] = useState<HandoffInitResponse | null>(null);
+  const [handoffLoading, setHandoffLoading] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
 
   const loadDevices = async () => {
     setLoadingDevices(true);
@@ -100,6 +119,10 @@ export function HostControlDrawer({
   useEffect(() => {
     if (open && isPrivileged) {
       void loadDevices();
+    }
+    if (!open) {
+      setConfirmTransferId(null);
+      setCopiedCmd(false);
     }
   }, [open, isPrivileged]);
 
@@ -116,6 +139,28 @@ export function HostControlDrawer({
       setPinError(status === 429 ? t("pinLockedOut") : t("invalidPin"));
     } finally {
       setVerifying(false);
+    }
+  };
+
+  const handleGenerateHandoff = async () => {
+    setHandoffLoading(true);
+    setCopiedCmd(false);
+    try {
+      const res = await onInitHandoff();
+      if (res) setHandoff(res);
+    } finally {
+      setHandoffLoading(false);
+    }
+  };
+
+  const handleCopyCommand = async () => {
+    if (!handoff) return;
+    try {
+      await navigator.clipboard.writeText(handoff.cliCommand);
+      setCopiedCmd(true);
+      window.setTimeout(() => setCopiedCmd(false), 2000);
+    } catch {
+      // ignore clipboard failures
     }
   };
 
@@ -266,6 +311,16 @@ export function HostControlDrawer({
                           onChange={(v) => void onUpdatePermissions({ allowGuestReorder: v })}
                         />
                         <ToggleRow
+                          label={t("permAllowDeleteOwn")}
+                          checked={permissions.allowGuestDeleteOwn}
+                          onChange={(v) => void onUpdatePermissions({ allowGuestDeleteOwn: v })}
+                        />
+                        <ToggleRow
+                          label={t("permAllowDuplicates")}
+                          checked={permissions.allowDuplicateTracks}
+                          onChange={(v) => void onUpdatePermissions({ allowDuplicateTracks: v })}
+                        />
+                        <ToggleRow
                           label={t("permAllowVolume")}
                           checked={permissions.allowGuestVolume}
                           onChange={(v) => void onUpdatePermissions({ allowGuestVolume: v })}
@@ -348,71 +403,181 @@ export function HostControlDrawer({
                         {t("membersSection")} ({memberList.length})
                       </h4>
                       <div className="space-y-2">
-                        {memberList.map((m) => (
-                          <div
-                            key={m.memberId}
-                            className="flex items-center justify-between gap-2 rounded-2xl border border-white/10 bg-white/[0.04] px-3.5 py-2.5"
-                          >
-                            <div className="flex min-w-0 items-center gap-2.5">
-                              <span
-                                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white"
-                                style={{ backgroundColor: m.avatarColor }}
-                              >
-                                {m.displayName.slice(0, 1).toUpperCase()}
-                              </span>
-                              <div className="min-w-0">
-                                <p className="truncate text-sm font-medium text-white">
-                                  {m.displayName}
-                                </p>
-                                <p className="text-[11px] text-white/50">
-                                  {m.role === "host"
-                                    ? t("roleHost")
-                                    : m.role === "cohost"
-                                      ? t("roleCohost")
-                                      : t("roleGuest")}
-                                </p>
-                              </div>
-                            </div>
+                        {memberList.map((m) => {
+                          const canModerate =
+                            m.role !== "host" && (role === "host" || m.role === "guest");
+                          const confirmingTransfer = confirmTransferId === m.memberId;
 
-                            {m.role !== "host" && (
-                              <div className="flex items-center gap-1">
-                                {role === "host" && (
+                          return (
+                            <div
+                              key={m.memberId}
+                              className="flex items-center justify-between gap-2 rounded-2xl border border-white/10 bg-white/[0.04] px-3.5 py-2.5"
+                            >
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                <span
+                                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white"
+                                  style={{ backgroundColor: m.avatarColor }}
+                                >
+                                  {m.displayName.slice(0, 1).toUpperCase()}
+                                </span>
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <p className="truncate text-sm font-medium text-white">
+                                      {m.displayName}
+                                    </p>
+                                    {m.isMuted && (
+                                      <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
+                                        {t("mutedBadge")}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-[11px] text-white/50">
+                                    {m.role === "host"
+                                      ? t("roleHost")
+                                      : m.role === "cohost"
+                                        ? t("roleCohost")
+                                        : t("roleGuest")}
+                                  </p>
+                                </div>
+                              </div>
+
+                              {canModerate && (
+                                <div className="flex items-center gap-1">
+                                  {role === "host" && (
+                                    <>
+                                      {confirmingTransfer ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setConfirmTransferId(null);
+                                            void onTransferHost(m.memberId);
+                                          }}
+                                          className="rounded-full bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-neutral-950 transition hover:bg-amber-300"
+                                        >
+                                          {t("confirmTransferHost")}
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmTransferId(m.memberId)}
+                                          className="rounded-full p-1.5 text-white/60 hover:bg-amber-500/20 hover:text-amber-300"
+                                          title={t("transferHost")}
+                                        >
+                                          <Crown className="h-4 w-4" />
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void onManageMember(
+                                            m.memberId,
+                                            m.role === "cohost" ? "demote" : "promote"
+                                          )
+                                        }
+                                        className="rounded-full p-1.5 text-white/60 hover:bg-white/10 hover:text-amber-300"
+                                        title={m.role === "cohost" ? t("demote") : t("promote")}
+                                      >
+                                        <Shield className="h-4 w-4" />
+                                      </button>
+                                    </>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() =>
                                       void onManageMember(
                                         m.memberId,
-                                        m.role === "cohost" ? "demote" : "promote"
+                                        m.isMuted ? "unmute" : "mute"
                                       )
                                     }
-                                    className="rounded-full p-1.5 text-white/60 hover:bg-white/10 hover:text-amber-300"
-                                    title={m.role === "cohost" ? t("demote") : t("promote")}
+                                    className={`rounded-full p-1.5 transition ${
+                                      m.isMuted
+                                        ? "bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
+                                        : "text-white/60 hover:bg-white/10 hover:text-amber-200"
+                                    }`}
+                                    title={m.isMuted ? t("unmute") : t("mute")}
                                   >
-                                    <Shield className="h-4 w-4" />
+                                    {m.isMuted ? (
+                                      <Volume2 className="h-4 w-4" />
+                                    ) : (
+                                      <VolumeX className="h-4 w-4" />
+                                    )}
                                   </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() => void onManageMember(m.memberId, "kick")}
-                                  className="rounded-full p-1.5 text-white/60 hover:bg-white/10 hover:text-white"
-                                  title={t("kick")}
-                                >
-                                  <UserMinus className="h-4 w-4" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => void onManageMember(m.memberId, "ban")}
-                                  className="rounded-full p-1.5 text-white/60 hover:bg-red-500/20 hover:text-red-300"
-                                  title={t("ban")}
-                                >
-                                  <Ban className="h-4 w-4" />
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        ))}
+                                  <button
+                                    type="button"
+                                    onClick={() => void onManageMember(m.memberId, "kick")}
+                                    className="rounded-full p-1.5 text-white/60 hover:bg-white/10 hover:text-white"
+                                    title={t("kick")}
+                                  >
+                                    <UserMinus className="h-4 w-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void onManageMember(m.memberId, "ban")}
+                                    className="rounded-full p-1.5 text-white/60 hover:bg-red-500/20 hover:text-red-300"
+                                    title={t("ban")}
+                                  >
+                                    <Ban className="h-4 w-4" />
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     </section>
+
+                    {/* Seamless Cross-Machine Server Handoff (Host Only) */}
+                    {role === "host" && (
+                      <section>
+                        <h4 className="mb-1.5 text-xs font-semibold uppercase tracking-wider text-white/55">
+                          {t("handoffSection")}
+                        </h4>
+                        <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-4">
+                          <p className="text-xs text-white/65">{t("handoffSubtitle")}</p>
+                          {!handoff ? (
+                            <GlassButton
+                              type="button"
+                              variant="glass"
+                              size="sm"
+                              disabled={handoffLoading}
+                              onClick={() => void handleGenerateHandoff()}
+                              className="mt-3 w-full"
+                            >
+                              <ArrowRightLeft className="h-3.5 w-3.5" />
+                              <span>
+                                {handoffLoading ? t("handoffGenerating") : t("handoffGenerate")}
+                              </span>
+                            </GlassButton>
+                          ) : (
+                            <div className="mt-3 space-y-2.5">
+                              <div className="overflow-x-auto rounded-xl border border-white/10 bg-black/40 p-2.5 font-mono text-[11px] text-emerald-200">
+                                <code>{handoff.cliCommand}</code>
+                              </div>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] text-white/45">
+                                  {t("handoffExpiresHint")}
+                                </span>
+                                <GlassButton
+                                  type="button"
+                                  variant="primary"
+                                  size="sm"
+                                  onClick={() => void handleCopyCommand()}
+                                >
+                                  {copiedCmd ? (
+                                    <Check className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <Copy className="h-3.5 w-3.5" />
+                                  )}
+                                  <span>
+                                    {copiedCmd ? t("handoffCopied") : t("handoffCopy")}
+                                  </span>
+                                </GlassButton>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </section>
+                    )}
                   </div>
                 )}
               </div>

@@ -31,6 +31,7 @@ import {
 import type {
   ConnectionStatus,
   Permissions,
+  QueueItem,
   RoomSnapshot,
   StoredSession,
   TrackResult,
@@ -52,6 +53,7 @@ export function App() {
 
   const clientRef = useRef<HostClient | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const lastReResolveAtRef = useRef<number>(0);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -98,7 +100,7 @@ export function App() {
     }
   }, []);
 
-  // Subscribe to SSE when a session is active
+  // Subscribe to WS/SSE when a session is active
   useEffect(() => {
     if (!session) {
       clientRef.current = null;
@@ -133,8 +135,18 @@ export function App() {
       },
       onNowPlaying: (np) =>
         setSnapshot((prev) => (prev ? { ...prev, nowPlaying: np } : prev)),
-      onQueueUpdated: (queue) =>
-        setSnapshot((prev) => (prev ? { ...prev, queue } : prev)),
+      onQueueUpdated: (payload) =>
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                queue: payload.items,
+                queueRevision: payload.revision,
+                lockedItemId: payload.lockedItemId,
+                autoplayPreview: payload.autoplayPreview,
+              }
+            : prev
+        ),
       onPermissionsUpdated: (permissions) =>
         setSnapshot((prev) => (prev ? { ...prev, permissions } : prev)),
       onMembersUpdated: (members) => {
@@ -156,6 +168,20 @@ export function App() {
               }
             : prev
         ),
+      onHostTransferred: (payload) => {
+        showToast(`${t("toastHostTransferred")}: ${payload.newHostName}`);
+      },
+      onHostMigrated: (payload) => {
+        if (!payload.tunnelUrl || payload.tunnelUrl === session.tunnelUrl) return;
+        const migrated: StoredSession = {
+          ...session,
+          tunnelUrl: payload.tunnelUrl,
+          code: payload.roomCode ?? session.code,
+        };
+        saveStoredSession(migrated);
+        setSession(migrated);
+        showToast(t("toastHostMigrated"));
+      },
     });
 
     return () => {
@@ -163,6 +189,30 @@ export function App() {
       unsubscribe();
     };
   }, [session?.tunnelUrl, session?.token, session?.memberId]);
+
+  // Fallback seamless migration: if the current host drops offline, re-resolve roomCode via broker.
+  useEffect(() => {
+    if (connStatus !== "offline" || !session?.code) return;
+    const now = Date.now();
+    if (now - lastReResolveAtRef.current < 10_000) return;
+    lastReResolveAtRef.current = now;
+
+    void resolveRoomCode(session.code)
+      .then((latestTunnelUrl) => {
+        if (latestTunnelUrl && latestTunnelUrl !== session.tunnelUrl) {
+          const migrated: StoredSession = {
+            ...session,
+            tunnelUrl: latestTunnelUrl,
+          };
+          saveStoredSession(migrated);
+          setSession(migrated);
+          showToast(t("toastHostMigrated"));
+        }
+      })
+      .catch(() => {
+        // Room truly offline or ended
+      });
+  }, [connStatus, session, showToast, t]);
 
   const handleJoinByCode = async (code: string, displayName: string) => {
     const clean = code.replace(/\D/g, "");
@@ -381,22 +431,79 @@ export function App() {
               <div className="lg:col-span-7">
                 <QueueDrawer
                   queue={snapshot.queue}
+                  autoplayPreview={snapshot.autoplayPreview ?? []}
                   members={snapshot.members}
                   permissions={snapshot.permissions}
                   role={session.role}
                   memberId={session.memberId}
                   onApprove={async (itemId) => {
                     if (!clientRef.current) return;
-                    await clientRef.current.approveQueueItem(itemId);
-                    showToast(t("toastTrackApproved"));
+                    try {
+                      await clientRef.current.approveQueueItem(itemId);
+                      showToast(t("toastTrackApproved"));
+                    } catch (err) {
+                      showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+                    }
+                  }}
+                  onReject={async (itemId) => {
+                    if (!clientRef.current) return;
+                    try {
+                      await clientRef.current.updateQueueItem(itemId, "reject");
+                    } catch (err) {
+                      showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+                    }
                   }}
                   onRemove={async (itemId) => {
                     if (!clientRef.current) return;
-                    await clientRef.current.removeQueueItem(itemId);
+                    try {
+                      await clientRef.current.removeQueueItem(itemId);
+                    } catch (err) {
+                      showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+                    }
+                  }}
+                  onPlayNext={async (itemId) => {
+                    if (!clientRef.current) return;
+                    try {
+                      await clientRef.current.updateQueueItem(itemId, "play_next");
+                      showToast(t("toastTrackMovedNext"));
+                    } catch (err) {
+                      showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+                    }
+                  }}
+                  onClearQueue={async () => {
+                    if (!clientRef.current) return;
+                    try {
+                      await clientRef.current.clearQueue(false);
+                      showToast(t("toastQueueCleared"));
+                    } catch (err) {
+                      showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+                    }
                   }}
                   onReorder={async (orderedIds) => {
                     if (!clientRef.current) return;
-                    await clientRef.current.reorderQueue(orderedIds);
+                    try {
+                      await clientRef.current.reorderQueue(orderedIds, snapshot.queueRevision);
+                    } catch (err) {
+                      if (err instanceof ApiError && err.status === 409) {
+                        const conflictItems = err.body?.items as QueueItem[] | undefined;
+                        const conflictRev = err.body?.revision as number | undefined;
+                        if (Array.isArray(conflictItems)) {
+                          setSnapshot((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  queue: conflictItems,
+                                  queueRevision: conflictRev ?? prev.queueRevision,
+                                }
+                              : prev
+                          );
+                        }
+                        showToast(t("errQueueConflict"));
+                      } else {
+                        showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+                      }
+                      throw err;
+                    }
                   }}
                 />
               </div>
@@ -445,16 +552,45 @@ export function App() {
                 }}
                 onSelectDevice={async (deviceId) => {
                   if (!clientRef.current) return;
-                  await clientRef.current.selectDevice(deviceId);
-                  showToast(t("toastSpeakerSwitched"));
+                  try {
+                    await clientRef.current.selectDevice(deviceId);
+                    showToast(t("toastSpeakerSwitched"));
+                  } catch (err) {
+                    showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+                  }
                 }}
                 onUpdatePermissions={async (patch: Partial<Permissions>) => {
                   if (!clientRef.current) return;
-                  await clientRef.current.updatePermissions(patch);
+                  try {
+                    await clientRef.current.updatePermissions(patch);
+                  } catch (err) {
+                    showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+                  }
                 }}
                 onManageMember={async (memberId, action) => {
                   if (!clientRef.current) return;
-                  await clientRef.current.manageMember(memberId, action);
+                  try {
+                    await clientRef.current.manageMember(memberId, action);
+                  } catch (err) {
+                    showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+                  }
+                }}
+                onTransferHost={async (targetMemberId) => {
+                  if (!clientRef.current) return;
+                  try {
+                    await clientRef.current.transferHost(targetMemberId);
+                  } catch (err) {
+                    showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+                  }
+                }}
+                onInitHandoff={async () => {
+                  if (!clientRef.current) return null;
+                  try {
+                    return await clientRef.current.initHandoff();
+                  } catch (err) {
+                    showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+                    return null;
+                  }
                 }}
               />
 
