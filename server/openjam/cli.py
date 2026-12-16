@@ -1,4 +1,4 @@
-"""CLI entrypoint for `openjam start`."""
+"""CLI entrypoint for `openjam start` and `openjam takeover`."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import logging
 import signal
 import sys
 
+import httpx
 import qrcode
 import uvicorn
 
@@ -49,16 +50,28 @@ async def _wait_for_local_server(port: int, timeout_sec: float = 10.0) -> None:
     raise RuntimeError(f"Local FastAPI server failed to bind on 127.0.0.1:{port}")
 
 
-async def _run_start(
+async def _run_host_lifecycle(
     *,
+    state: RoomState,
     port: int,
     no_tunnel: bool,
     no_spotify: bool,
     broker_url: str,
-    room_name: str,
+    takeover_code: str | None = None,
+    takeover_old_tunnel: str | None = None,
+    takeover_handoff_token: str | None = None,
 ) -> int:
-    state = RoomState(room_name=room_name)
-    app = create_app(state=state)
+    stop_event = asyncio.Event()
+    handed_off = False
+
+    async def _on_handoff_complete(new_tunnel_url: str) -> None:
+        nonlocal handed_off
+        handed_off = True
+        logger.info("Room handed off to %s; shutting down gracefully...", new_tunnel_url)
+        await asyncio.sleep(1.5)
+        stop_event.set()
+
+    app = create_app(state=state, on_handoff_complete=_on_handoff_complete)
     spotify = app.state.spotify
 
     if not no_spotify:
@@ -76,7 +89,6 @@ async def _run_start(
     # Handle signals ourselves so tunnel revocation completes before exit.
     server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
 
-    stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError):
@@ -89,7 +101,42 @@ async def _run_start(
         logger.info("Starting local OpenJam server on 127.0.0.1:%d...", port)
         await _wait_for_local_server(port)
 
-        if no_tunnel:
+        if takeover_code and takeover_old_tunnel and takeover_handoff_token:
+            if no_tunnel:
+                new_tunnel_url = f"http://127.0.0.1:{port}"
+            else:
+                if not state.brokerRevokeToken:
+                    raise RuntimeError("Handoff bundle is missing broker revoke token")
+                logger.info("Starting Cloudflare Quick Tunnel for takeover...")
+                tunnel_mgr = TunnelManager(port=port, broker_url=broker_url)
+                reg = await tunnel_mgr.start_takeover(takeover_code, state.brokerRevokeToken)
+                state.roomCode = reg.code
+                state.brokerRevokeToken = reg.revoke_token
+                new_tunnel_url = reg.tunnel_url
+
+            if not no_spotify and state.nowPlaying.trackUri:
+                await spotify.resume_from_handoff(
+                    state.nowPlaying.trackUri,
+                    state.nowPlaying.positionMs,
+                    state.nowPlaying.isPlaying,
+                )
+
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                await client.post(
+                    f"{takeover_old_tunnel.rstrip('/')}/api/host/handoff/complete",
+                    headers={"X-Handoff-Token": takeover_handoff_token},
+                    json={"newTunnelUrl": new_tunnel_url},
+                )
+
+            join_url = f"https://jam.bkev.in/#c={state.roomCode or takeover_code}"
+            print("\n=== OpenJam Host Takeover Complete ===")
+            print(f"Room Code : {format_room_code(state.roomCode or takeover_code)}")
+            print(f"Host PIN  : {state.hostPin}")
+            print(f"Join URL  : {join_url}")
+            print(f"Tunnel    : {new_tunnel_url}")
+            print(f"Members   : {state.active_member_count()} | Queued: {len(state.queue)}")
+            print("Press Ctrl+C to close the room and revoke the code.\n", flush=True)
+        elif no_tunnel:
             print("\n=== OpenJam Host Ready (Local Mode) ===")
             print(f"Local URL : http://127.0.0.1:{port}")
             print(f"Host PIN  : {state.hostPin}")
@@ -99,6 +146,7 @@ async def _run_start(
             tunnel_mgr = TunnelManager(port=port, broker_url=broker_url)
             reg = await tunnel_mgr.start()
             state.roomCode = reg.code
+            state.brokerRevokeToken = reg.revoke_token
             join_url = f"https://jam.bkev.in/#c={reg.code}"
             print("\n=== OpenJam Host Ready ===")
             print(f"Room Code : {format_room_code(reg.code)}")
@@ -122,14 +170,85 @@ async def _run_start(
             raise server_task.exception()  # type: ignore[misc]
     finally:
         if tunnel_mgr is not None:
-            print("\nClosing room and revoking code...")
-            await tunnel_mgr.stop()
+            if handed_off:
+                print("\nRoom handed off cleanly. Closing old tunnel without revoking code...")
+                await tunnel_mgr.stop(revoke=False)
+            else:
+                print("\nClosing room and revoking code...")
+                await tunnel_mgr.stop(revoke=True)
         await spotify.close()
         server.should_exit = True
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await asyncio.wait_for(server_task, timeout=5.0)
 
     return 0
+
+
+async def _run_start(
+    *,
+    port: int,
+    no_tunnel: bool,
+    no_spotify: bool,
+    broker_url: str,
+    room_name: str,
+) -> int:
+    state = RoomState(room_name=room_name)
+    return await _run_host_lifecycle(
+        state=state,
+        port=port,
+        no_tunnel=no_tunnel,
+        no_spotify=no_spotify,
+        broker_url=broker_url,
+    )
+
+
+async def _run_takeover(
+    *,
+    code: str,
+    handoff_token: str,
+    old_tunnel_url: str | None,
+    port: int,
+    no_tunnel: bool,
+    no_spotify: bool,
+    broker_url: str,
+) -> int:
+    cleaned_code = "".join(ch for ch in code if ch.isdigit())
+    broker = broker_url.rstrip("/")
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        source_tunnel = old_tunnel_url.rstrip("/") if old_tunnel_url else None
+        if not source_tunnel:
+            resolve_resp = await client.get(f"{broker}/api/resolve/{cleaned_code}")
+            if resolve_resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Could not resolve room {cleaned_code} ({resolve_resp.status_code}): {resolve_resp.text}"
+                )
+            source_tunnel = str(resolve_resp.json()["tunnelUrl"]).rstrip("/")
+
+        export_resp = await client.get(
+            f"{source_tunnel}/api/host/handoff/export",
+            headers={"X-Handoff-Token": handoff_token.strip()},
+        )
+        if export_resp.status_code >= 400:
+            raise RuntimeError(
+                f"Failed to fetch handoff bundle ({export_resp.status_code}): {export_resp.text}"
+            )
+        bundle = export_resp.json()
+
+    state = RoomState.from_handoff_bundle(bundle)
+    if cleaned_code and not state.roomCode:
+        state.roomCode = cleaned_code
+
+    return await _run_host_lifecycle(
+        state=state,
+        port=port,
+        no_tunnel=no_tunnel,
+        no_spotify=no_spotify,
+        broker_url=broker,
+        takeover_code=cleaned_code or state.roomCode,
+        takeover_old_tunnel=source_tunnel,
+        takeover_handoff_token=handoff_token.strip(),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -158,6 +277,34 @@ def build_parser() -> argparse.ArgumentParser:
         default="OpenJam Room",
         help="Room display name",
     )
+
+    takeover_p = sub.add_parser(
+        "takeover",
+        help="Seamlessly take over hosting an active OpenJam room using a handoff token",
+    )
+    takeover_p.add_argument("--code", required=True, help="6-digit room code")
+    takeover_p.add_argument("--handoff", required=True, help="One-time handoff token from current host")
+    takeover_p.add_argument(
+        "--from-url",
+        default=None,
+        help="Optional current host URL (skips broker resolve, useful for local testing)",
+    )
+    takeover_p.add_argument("--port", type=int, default=8000, help="Local port (default: 8000)")
+    takeover_p.add_argument(
+        "--no-tunnel",
+        action="store_true",
+        help="Run takeover locally without cloudflared",
+    )
+    takeover_p.add_argument(
+        "--no-spotify",
+        action="store_true",
+        help="Skip Spotify Connect auth",
+    )
+    takeover_p.add_argument(
+        "--broker",
+        default=DEFAULT_BROKER_URL,
+        help=f"Broker base URL (default: {DEFAULT_BROKER_URL})",
+    )
     return parser
 
 
@@ -175,6 +322,21 @@ def main(argv: list[str] | None = None) -> int:
                     no_spotify=args.no_spotify,
                     broker_url=args.broker,
                     room_name=args.name,
+                )
+            )
+        except KeyboardInterrupt:
+            return 0
+    if args.command == "takeover":
+        try:
+            return asyncio.run(
+                _run_takeover(
+                    code=args.code,
+                    handoff_token=args.handoff,
+                    old_tunnel_url=args.from_url,
+                    port=args.port,
+                    no_tunnel=args.no_tunnel,
+                    no_spotify=args.no_spotify,
+                    broker_url=args.broker,
                 )
             )
         except KeyboardInterrupt:

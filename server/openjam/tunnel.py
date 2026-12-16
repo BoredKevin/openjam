@@ -1,4 +1,4 @@
-"""cloudflared Quick Tunnel subprocess and OpenJam broker registration/heartbeat."""
+"""cloudflared Quick Tunnel subprocess and OpenJam broker registration/transfer/heartbeat."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ import os
 import re
 import shutil
 import sys
-from pathlib import Path
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 
@@ -26,7 +26,6 @@ class TunnelRegistration:
     code: str
     revoke_token: str
     expires_in_sec: int
-
 
 
 def _cloudflared_bin() -> str:
@@ -51,8 +50,8 @@ class TunnelManager:
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._drain_tasks: list[asyncio.Task[None]] = []
 
-    async def start(self, timeout_sec: float = 30.0) -> TunnelRegistration:
-        """Spawn cloudflared, wait for the trycloudflare URL, and register with the broker."""
+    async def _spawn_tunnel(self, timeout_sec: float = 30.0) -> str:
+        """Spawn cloudflared and wait until the trycloudflare URL is reachable."""
         local_url = f"http://127.0.0.1:{self.port}"
         self.process = await asyncio.create_subprocess_exec(
             _cloudflared_bin(),
@@ -85,15 +84,34 @@ class TunnelManager:
         try:
             tunnel_url = await asyncio.wait_for(url_future, timeout=timeout_sec)
         except TimeoutError as exc:
-            await self.stop()
+            await self.stop(revoke=False)
             raise RuntimeError(
                 f"Timed out after {timeout_sec:.0f}s waiting for cloudflared tunnel URL"
             ) from exc
 
         logger.info("Tunnel URL acquired: %s (waiting for edge route)...", tunnel_url)
         await self._wait_for_tunnel_ready(tunnel_url)
+        return tunnel_url
+
+    async def start(self, timeout_sec: float = 30.0) -> TunnelRegistration:
+        """Spawn cloudflared, wait for the trycloudflare URL, and register with the broker."""
+        tunnel_url = await self._spawn_tunnel(timeout_sec=timeout_sec)
         logger.info("Registering room with broker %s...", self.broker_url)
         reg = await self._register_with_broker(tunnel_url)
+        self.registration = reg
+        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+        return reg
+
+    async def start_takeover(
+        self,
+        code: str,
+        old_revoke_token: str,
+        timeout_sec: float = 30.0,
+    ) -> TunnelRegistration:
+        """Spawn cloudflared and atomically transfer an existing room code to this tunnel."""
+        tunnel_url = await self._spawn_tunnel(timeout_sec=timeout_sec)
+        logger.info("Transferring room %s to %s via broker %s...", code, tunnel_url, self.broker_url)
+        reg = await self._transfer_with_broker(code, old_revoke_token, tunnel_url)
         self.registration = reg
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         return reg
@@ -118,7 +136,7 @@ class TunnelManager:
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(endpoint, json={"tunnelUrl": tunnel_url})
             if resp.status_code >= 400:
-                await self.stop()
+                await self.stop(revoke=False)
                 raise RuntimeError(
                     f"Broker registration failed ({resp.status_code}): {resp.text}"
                 )
@@ -126,6 +144,33 @@ class TunnelManager:
             return TunnelRegistration(
                 tunnel_url=tunnel_url,
                 code=str(data["code"]),
+                revoke_token=str(data["revokeToken"]),
+                expires_in_sec=int(data.get("expiresInSec", 7200)),
+            )
+
+    async def _transfer_with_broker(
+        self,
+        code: str,
+        old_revoke_token: str,
+        tunnel_url: str,
+    ) -> TunnelRegistration:
+        endpoint = f"{self.broker_url}/api/transfer/{code}"
+        headers = {"Authorization": f"Bearer {old_revoke_token}"}
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                endpoint,
+                headers=headers,
+                json={"tunnelUrl": tunnel_url},
+            )
+            if resp.status_code >= 400:
+                await self.stop(revoke=False)
+                raise RuntimeError(
+                    f"Broker room transfer failed ({resp.status_code}): {resp.text}"
+                )
+            data = resp.json()
+            return TunnelRegistration(
+                tunnel_url=tunnel_url,
+                code=str(data.get("code", code)),
                 revoke_token=str(data["revokeToken"]),
                 expires_in_sec=int(data.get("expiresInSec", 7200)),
             )
@@ -147,8 +192,8 @@ class TunnelManager:
             except Exception as exc:
                 logger.warning("Broker heartbeat error: %s", exc)
 
-    async def stop(self) -> None:
-        """Revoke the broker code and terminate cloudflared cleanly."""
+    async def stop(self, *, revoke: bool = True) -> None:
+        """Terminate cloudflared cleanly, optionally revoking the broker code."""
         if self._heartbeat_task is not None:
             self._heartbeat_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -158,13 +203,14 @@ class TunnelManager:
         if self.registration is not None:
             reg = self.registration
             self.registration = None
-            endpoint = f"{self.broker_url}/api/register/{reg.code}"
-            headers = {"Authorization": f"Bearer {reg.revoke_token}"}
-            try:
-                async with httpx.AsyncClient(timeout=5.0) as client:
-                    await client.delete(endpoint, headers=headers)
-            except Exception as exc:
-                logger.warning("Failed to revoke broker code %s: %s", reg.code, exc)
+            if revoke:
+                endpoint = f"{self.broker_url}/api/register/{reg.code}"
+                headers = {"Authorization": f"Bearer {reg.revoke_token}"}
+                try:
+                    async with httpx.AsyncClient(timeout=5.0) as client:
+                        await client.delete(endpoint, headers=headers)
+                except Exception as exc:
+                    logger.warning("Failed to revoke broker code %s: %s", reg.code, exc)
 
         if self.process is not None and self.process.returncode is None:
             self.process.terminate()

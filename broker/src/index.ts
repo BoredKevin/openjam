@@ -267,6 +267,57 @@ async function handleHeartbeat(code: string, request: Request, env: Env): Promis
   return jsonResponse({ ok: true, expiresInSec: ROOM_TTL_SEC }, 200);
 }
 
+async function handleTransfer(code: string, request: Request, env: Env): Promise<Response> {
+  const auth = await verifyCodeAndToken(env, code, request);
+  if (!auth.ok) return auth.response;
+
+  let body: { tunnelUrl?: unknown };
+  try {
+    body = (await request.json()) as { tunnelUrl?: unknown };
+  } catch {
+    return jsonResponse({ error: "Invalid JSON body" }, 400);
+  }
+
+  const tunnelUrl = typeof body?.tunnelUrl === "string" ? body.tunnelUrl.trim() : "";
+  if (!TUNNEL_URL_REGEX.test(tunnelUrl)) {
+    return jsonResponse(
+      { error: "tunnelUrl must match ^https://[a-z0-9-]+\\.trycloudflare\\.com$" },
+      400
+    );
+  }
+
+  const healthy = await verifyTunnelHealth(tunnelUrl);
+  if (!healthy) {
+    return jsonResponse(
+      { error: "New tunnel health check failed (expected HTTP 200 with { app: 'openjam' })" },
+      422
+    );
+  }
+
+  const newRevokeToken = generateRevokeToken();
+  const newRevokeTokenHash = await sha256Hex(newRevokeToken);
+  const updatedRecord: RoomRecord = {
+    tunnelUrl,
+    revokeTokenHash: newRevokeTokenHash,
+  };
+
+  await env.ROOMS_KV.put(`room:${code}`, JSON.stringify(updatedRecord), {
+    expirationTtl: ROOM_TTL_SEC,
+  });
+
+  console.log(JSON.stringify({ event: "room_transferred", code }));
+  return jsonResponse(
+    {
+      ok: true,
+      code,
+      tunnelUrl,
+      revokeToken: newRevokeToken,
+      expiresInSec: ROOM_TTL_SEC,
+    },
+    200
+  );
+}
+
 async function handleDelete(code: string, request: Request, env: Env): Promise<Response> {
   const auth = await verifyCodeAndToken(env, code, request);
   if (!auth.ok) return auth.response;
@@ -297,6 +348,11 @@ export default {
     const heartbeatMatch = /^\/api\/heartbeat\/([^/]+)$/.exec(path);
     if (request.method === "POST" && heartbeatMatch) {
       return handleHeartbeat(heartbeatMatch[1], request, env);
+    }
+
+    const transferMatch = /^\/api\/transfer\/([^/]+)$/.exec(path);
+    if (request.method === "POST" && transferMatch) {
+      return handleTransfer(transferMatch[1], request, env);
     }
 
     const deleteMatch = /^\/api\/register\/([^/]+)$/.exec(path);
