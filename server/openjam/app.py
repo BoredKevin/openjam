@@ -1,4 +1,4 @@
-"""FastAPI application, CORS, SSE event broadcaster, and OpenJam API routes."""
+"""FastAPI application, CORS, authorized SSE/WS broadcaster, Queue CRUD, and Host Transfer routes."""
 
 from __future__ import annotations
 
@@ -6,8 +6,7 @@ import asyncio
 import json
 import logging
 import os
-import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import Any, Literal
 
 from fastapi import (
@@ -22,36 +21,37 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import __version__
+from .authz import AuthzAction, authorize
 from .spotify import SpotifyService
-from .state import Member, RoomState, SkipMode
+from .state import Member, QueueItem, RoomState, SkipMode
 
 logger = logging.getLogger("openjam.app")
 
 
 class SSEBroadcaster:
-    """Manages active WebSocket and SSE subscribers and broadcasts JSON events."""
+    """Manages active WebSocket and SSE subscribers with per-member AuthZ-aware broadcasts."""
 
     def __init__(self) -> None:
-        self._subscribers: set[asyncio.Queue[str]] = set()
-        self._ws_subscribers: set[WebSocket] = set()
+        self._subscribers: dict[asyncio.Queue[str], str | None] = {}
+        self._ws_subscribers: dict[WebSocket, str | None] = {}
 
-    def subscribe(self) -> asyncio.Queue[str]:
+    def subscribe(self, member_id: str | None = None) -> asyncio.Queue[str]:
         q: asyncio.Queue[str] = asyncio.Queue(maxsize=100)
-        self._subscribers.add(q)
+        self._subscribers[q] = member_id
         return q
 
     def unsubscribe(self, q: asyncio.Queue[str]) -> None:
-        self._subscribers.discard(q)
+        self._subscribers.pop(q, None)
 
-    def subscribe_ws(self, ws: WebSocket) -> None:
-        self._ws_subscribers.add(ws)
+    def subscribe_ws(self, ws: WebSocket, member_id: str | None = None) -> None:
+        self._ws_subscribers[ws] = member_id
 
     def unsubscribe_ws(self, ws: WebSocket) -> None:
-        self._ws_subscribers.discard(ws)
+        self._ws_subscribers.pop(ws, None)
 
     async def broadcast(self, event: str, data: Any) -> None:
         encoded = json.dumps(data)
@@ -63,7 +63,7 @@ class SSEBroadcaster:
             except asyncio.QueueFull:
                 stale.append(q)
         for q in stale:
-            self._subscribers.discard(q)
+            self._subscribers.pop(q, None)
 
         if self._ws_subscribers:
             ws_payload = json.dumps({"event": event, "data": data})
@@ -74,7 +74,35 @@ class SSEBroadcaster:
                 except Exception:
                     stale_ws.append(ws)
             for ws in stale_ws:
-                self._ws_subscribers.discard(ws)
+                self._ws_subscribers.pop(ws, None)
+
+    async def broadcast_per_member(
+        self,
+        event: str,
+        payload_factory: Callable[[str | None], Any],
+    ) -> None:
+        stale: list[asyncio.Queue[str]] = []
+        for q, member_id in list(self._subscribers.items()):
+            data = payload_factory(member_id)
+            payload = f"event: {event}\ndata: {json.dumps(data)}\n\n"
+            try:
+                q.put_nowait(payload)
+            except asyncio.QueueFull:
+                stale.append(q)
+        for q in stale:
+            self._subscribers.pop(q, None)
+
+        if self._ws_subscribers:
+            stale_ws: list[WebSocket] = []
+            for ws, member_id in list(self._ws_subscribers.items()):
+                data = payload_factory(member_id)
+                ws_payload = json.dumps({"event": event, "data": data})
+                try:
+                    await ws.send_text(ws_payload)
+                except Exception:
+                    stale_ws.append(ws)
+            for ws in stale_ws:
+                self._ws_subscribers.pop(ws, None)
 
 
 class JoinRequest(BaseModel):
@@ -84,6 +112,16 @@ class JoinRequest(BaseModel):
 class HostVerifyRequest(BaseModel):
     pin: str = Field(min_length=4, max_length=16)
     memberId: str | None = None
+
+
+class HostTransferRequest(BaseModel):
+    targetMemberId: str = Field(min_length=1)
+    demoteSelfTo: Literal["cohost", "guest"] = "cohost"
+    rotatePin: bool = False
+
+
+class HandoffCompleteRequest(BaseModel):
+    newTunnelUrl: str = Field(min_length=1)
 
 
 class QueueAddRequest(BaseModel):
@@ -97,6 +135,12 @@ class QueueAddRequest(BaseModel):
 
 class QueueReorderRequest(BaseModel):
     orderedIds: list[str]
+    expectedRevision: int | None = None
+
+
+class QueueUpdateRequest(BaseModel):
+    action: Literal["move", "play_next", "approve", "reject"]
+    targetIndex: int | None = Field(default=None, ge=0)
 
 
 class PlaybackActionRequest(BaseModel):
@@ -110,8 +154,10 @@ class PermissionsPatchRequest(BaseModel):
     allowGuestSkip: SkipMode | None = None
     voteSkipRatio: float | None = Field(default=None, ge=0.1, le=1.0)
     allowGuestReorder: bool | None = None
+    allowGuestDeleteOwn: bool | None = None
     allowGuestVolume: bool | None = None
     blockExplicit: bool | None = None
+    allowDuplicateTracks: bool | None = None
     maxQueuedPerGuest: int | None = Field(default=None, ge=1, le=50)
 
 
@@ -142,16 +188,23 @@ def _client_ip(request: Request) -> str:
 def create_app(
     state: RoomState | None = None,
     spotify: SpotifyService | None = None,
+    on_handoff_complete: Callable[[str], Awaitable[None]] | None = None,
 ) -> FastAPI:
     """Create and configure the OpenJam FastAPI application."""
     room_state = state or RoomState()
     broadcaster = SSEBroadcaster()
 
+    async def _broadcast_queue() -> None:
+        await broadcaster.broadcast_per_member(
+            "queue_updated",
+            lambda mid: room_state.queue_payload(room_state.members.get(mid) if mid else None),
+        )
+
     async def _on_now_playing_change(now_playing: dict[str, Any]) -> None:
         await broadcaster.broadcast("now_playing", now_playing)
 
-    async def _on_queue_change(queue: list[dict[str, Any]]) -> None:
-        await broadcaster.broadcast("queue_updated", queue)
+    async def _on_queue_change() -> None:
+        await _broadcast_queue()
 
     async def _on_device_change(device: dict[str, Any]) -> None:
         await broadcaster.broadcast("device_updated", device)
@@ -183,63 +236,80 @@ def create_app(
         allow_headers=["*"],
     )
 
-    def _extract_member(
-        authorization: str | None = Header(default=None),
-        x_session_token: str | None = Header(default=None),
-    ) -> Member:
-        token: str | None = None
-        if authorization and authorization.lower().startswith("bearer "):
-            token = authorization[7:].strip()
-        elif x_session_token:
-            token = x_session_token.strip()
-
-        if token:
-            member = room_state.verify_token(token)
-            if member is None:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Invalid or expired session token",
-                )
-            return member
-
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required",
-        )
-
-    def _require_privileged(member: Member = Depends(_extract_member)) -> Member:
-        if not room_state.is_privileged(member):
+    def _resolve_token_member(token: str | None) -> Member:
+        if not token:
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Host or co-host privileges required",
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required",
+            )
+        member = room_state.verify_token(token)
+        if member is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired session token",
             )
         return member
 
-    async def _dispatch_if_connected(track_uri: str) -> bool:
-        if spotify_svc.player is None:
-            return False
-        try:
-            await spotify_svc.add_to_queue(track_uri)
-            return True
-        except Exception as exc:
-            logger.warning("Failed to dispatch track %s to Spotify: %s", track_uri, exc)
-            return False
+    def _extract_member(
+        authorization: str | None = Header(default=None),
+        x_session_token: str | None = Header(default=None),
+        token: str | None = Query(default=None),
+    ) -> Member:
+        raw: str | None = None
+        if authorization and authorization.lower().startswith("bearer "):
+            raw = authorization[7:].strip()
+        elif x_session_token:
+            raw = x_session_token.strip()
+        elif token:
+            raw = token.strip()
+        return _resolve_token_member(raw)
+
+    def _enforce(
+        actor: Member,
+        action: AuthzAction,
+        *,
+        item: QueueItem | None = None,
+        target_member: Member | None = None,
+        track_uri: str | None = None,
+        is_explicit: bool = False,
+        playback_action: str | None = None,
+    ) -> None:
+        decision = authorize(
+            room_state,
+            actor,
+            action,
+            item=item,
+            target_member=target_member,
+            track_uri=track_uri,
+            is_explicit=is_explicit,
+            playback_action=playback_action,
+        )
+        if not decision.allowed:
+            raise HTTPException(
+                status_code=decision.status_code,
+                detail=decision.reason or "Forbidden",
+            )
 
     @app.get("/api/health")
     async def health() -> dict[str, str]:
         return {"app": "openjam", "version": __version__}
 
     @app.get("/api/snapshot")
-    async def get_snapshot() -> dict[str, Any]:
-        return room_state.snapshot()
+    async def get_snapshot(member: Member = Depends(_extract_member)) -> dict[str, Any]:
+        _enforce(member, "queue:read")
+        return room_state.snapshot(member)
 
     @app.websocket("/api/ws")
-    async def websocket_events(ws: WebSocket) -> None:
+    async def websocket_events(ws: WebSocket, token: str | None = Query(default=None)) -> None:
+        member = room_state.verify_token(token.strip()) if token else None
+        if member is None:
+            await ws.close(code=4401, reason="Authentication required")
+            return
         await ws.accept()
-        broadcaster.subscribe_ws(ws)
+        broadcaster.subscribe_ws(ws, member.memberId)
         try:
             await ws.send_text(
-                json.dumps({"event": "snapshot", "data": room_state.snapshot()})
+                json.dumps({"event": "snapshot", "data": room_state.snapshot(member)})
             )
             while True:
                 try:
@@ -252,14 +322,17 @@ def create_app(
             broadcaster.unsubscribe_ws(ws)
 
     @app.get("/api/events")
-    async def events(request: Request) -> StreamingResponse:
-        q = broadcaster.subscribe()
+    async def events(
+        request: Request,
+        member: Member = Depends(_extract_member),
+    ) -> StreamingResponse:
+        q = broadcaster.subscribe(member.memberId)
 
         async def event_stream() -> AsyncGenerator[str, None]:
             try:
                 # Pad initial frame so reverse proxies flush the SSE stream immediately.
                 yield f": {' ' * 2048}\n\n"
-                initial = f"event: snapshot\ndata: {json.dumps(room_state.snapshot())}\n\n"
+                initial = f"event: snapshot\ndata: {json.dumps(room_state.snapshot(member))}\n\n"
                 yield initial
                 while True:
                     if await request.is_disconnected():
@@ -320,25 +393,135 @@ def create_app(
         room_state.clear_pin_failures(ip)
         member, token = result
         await broadcaster.broadcast("members_updated", room_state.snapshot()["members"])
+        await _broadcast_queue()
         return {
             "memberId": member.memberId,
             "role": member.role,
             "token": token,
         }
 
+    @app.post("/api/host/transfer")
+    async def transfer_host(
+        body: HostTransferRequest,
+        actor: Member = Depends(_extract_member),
+    ) -> dict[str, Any]:
+        target = room_state.members.get(body.targetMemberId)
+        _enforce(actor, "host:transfer", target_member=target)
+
+        transferred = room_state.transfer_host(
+            actor,
+            body.targetMemberId,
+            demote_self_to=body.demoteSelfTo,
+            rotate_pin=body.rotatePin,
+        )
+        if transferred is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Target member not found",
+            )
+        new_host, previous_host, active_pin = transferred
+        members_snapshot = room_state.snapshot()["members"]
+        await broadcaster.broadcast("members_updated", members_snapshot)
+        await broadcaster.broadcast(
+            "host_transferred",
+            {
+                "newHostId": new_host.memberId,
+                "newHostName": new_host.displayName,
+                "previousHostId": previous_host.memberId,
+                "previousHostRole": previous_host.role,
+            },
+        )
+        await _broadcast_queue()
+        return {
+            "ok": True,
+            "newHostId": new_host.memberId,
+            "previousHostRole": previous_host.role,
+            "pinRotated": body.rotatePin,
+            "hostPin": active_pin if body.rotatePin else None,
+            "members": members_snapshot,
+        }
+
+    @app.post("/api/host/handoff/init")
+    async def init_host_handoff(actor: Member = Depends(_extract_member)) -> dict[str, Any]:
+        _enforce(actor, "host:handoff")
+        session = room_state.init_handoff(actor)
+        code_arg = room_state.roomCode or "<ROOM_CODE>"
+        return {
+            "handoffToken": session.token,
+            "expiresAt": session.expiresAt,
+            "roomCode": room_state.roomCode,
+            "cliCommand": f"openjam takeover --code {code_arg} --handoff {session.token}",
+        }
+
+    @app.get("/api/host/handoff/export")
+    async def export_host_handoff(
+        x_handoff_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        if not x_handoff_token:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing X-Handoff-Token header",
+            )
+        bundle = room_state.export_handoff_bundle(x_handoff_token)
+        if bundle is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid or expired handoff token",
+            )
+        return bundle
+
+    @app.post("/api/host/handoff/complete")
+    async def complete_host_handoff(
+        body: HandoffCompleteRequest,
+        x_handoff_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        if not x_handoff_token:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing X-Handoff-Token header",
+            )
+        ok = room_state.complete_handoff(x_handoff_token, body.newTunnelUrl.strip())
+        if not ok:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid or expired handoff token",
+            )
+        await broadcaster.broadcast(
+            "host_migrated",
+            {
+                "tunnelUrl": body.newTunnelUrl.strip(),
+                "roomCode": room_state.roomCode,
+            },
+        )
+        if on_handoff_complete is not None:
+            asyncio.create_task(on_handoff_complete(body.newTunnelUrl.strip()))
+        return {"ok": True}
+
     @app.get("/api/search")
-    async def search_tracks(q: str = Query(min_length=1, max_length=200)) -> dict[str, Any]:
+    async def search_tracks(
+        q: str = Query(min_length=1, max_length=200),
+        member: Member = Depends(_extract_member),
+    ) -> dict[str, Any]:
+        _enforce(member, "queue:read")
         tracks = await spotify_svc.search(q, limit=15)
         return {"tracks": tracks}
+
+    @app.get("/api/queue")
+    async def get_queue(member: Member = Depends(_extract_member)) -> dict[str, Any]:
+        _enforce(member, "queue:read")
+        return room_state.queue_payload(member)
 
     @app.post("/api/queue")
     async def add_queue_item(
         body: QueueAddRequest,
         member: Member = Depends(_extract_member),
     ) -> dict[str, Any]:
-        err = room_state.can_enqueue(member, body.isExplicit)
-        if err is not None:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=err)
+        _enforce(
+            member,
+            "queue:create",
+            track_uri=body.trackUri,
+            is_explicit=body.isExplicit,
+        )
 
         item = room_state.add_to_queue(
             member,
@@ -349,83 +532,155 @@ def create_app(
             duration_ms=body.durationMs,
             is_explicit=body.isExplicit,
         )
-        if item.status == "queued":
-            if await _dispatch_if_connected(item.trackUri):
-                item.status = "dispatched"
-                item.dispatchedAt = time.time()
 
-        await broadcaster.broadcast("queue_updated", [i.to_dict() for i in room_state.queue])
-        return {"item": item.to_dict()}
+        # Only dispatch immediately if Spotify is connected AND we are idle or in the JIT window.
+        if item.status == "queued" and spotify_svc.player is not None:
+            await spotify_svc.maybe_dispatch_next(force=False)
 
-    @app.post("/api/queue/{item_id}/approve")
-    async def approve_queue_item(
-        item_id: str,
-        _member: Member = Depends(_require_privileged),
-    ) -> dict[str, Any]:
-        item = room_state.get_queue_item(item_id)
-        if item is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Queue item not found")
-        item.status = "queued"
-        if await _dispatch_if_connected(item.trackUri):
-            item.status = "dispatched"
-            item.dispatchedAt = time.time()
-        await broadcaster.broadcast("queue_updated", [i.to_dict() for i in room_state.queue])
-        return {"item": item.to_dict()}
-
-    @app.delete("/api/queue/{item_id}")
-    async def delete_queue_item(
-        item_id: str,
-        member: Member = Depends(_extract_member),
-    ) -> dict[str, bool]:
-        item = room_state.get_queue_item(item_id)
-        if item is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Queue item not found")
-        if not room_state.is_privileged(member) and item.addedBy != member.memberId:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You can only remove tracks you added",
-            )
-        room_state.remove_queue_item(item_id)
-        if item.status == "dispatched" and spotify_svc.player is not None:
-            try:
-                await spotify_svc.remove_from_queue(item.trackUri, uid=item.connectUid)
-            except Exception as exc:
-                logger.warning("Failed to remove track %s from Spotify queue: %s", item.trackUri, exc)
-        await broadcaster.broadcast("queue_updated", [i.to_dict() for i in room_state.queue])
-        return {"ok": True}
+        await _broadcast_queue()
+        return {
+            "item": item.to_dict(),
+            "revision": room_state.queueRevision,
+        }
 
     @app.patch("/api/queue/reorder")
     async def reorder_queue(
         body: QueueReorderRequest,
         member: Member = Depends(_extract_member),
-    ) -> dict[str, Any]:
-        if not room_state.is_privileged(member) and not room_state.permissions.allowGuestReorder:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Guest queue reordering is disabled",
-            )
-        if not room_state.reorder_queue(body.orderedIds):
+    ) -> Any:
+        _enforce(member, "queue:reorder")
+        ok, err = room_state.reorder_queue(
+            body.orderedIds,
+            expected_revision=body.expectedRevision,
+            actor_id=member.memberId,
+        )
+        if not ok:
+            if err == "revision_conflict":
+                return JSONResponse(
+                    status_code=status.HTTP_409_CONFLICT,
+                    content={
+                        "detail": "Queue changed concurrently; please retry",
+                        "code": "revision_conflict",
+                        **room_state.queue_payload(member),
+                    },
+                )
+            if err == "locked_item_cannot_move":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Cannot reorder a track already queued on the speaker",
+                )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="orderedIds must match current queue items exactly",
+                detail="orderedIds must match current unlocked queue items exactly",
             )
+        await _broadcast_queue()
+        return room_state.queue_payload(member)
+
+    @app.patch("/api/queue/{item_id}")
+    async def update_queue_item(
+        item_id: str,
+        body: QueueUpdateRequest,
+        member: Member = Depends(_extract_member),
+    ) -> dict[str, Any]:
+        item = room_state.get_queue_item(item_id)
+        if item is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Queue item not found")
+
+        if body.action == "approve":
+            _enforce(member, "queue:approve", item=item)
+            room_state.approve_queue_item(item_id, member.memberId)
+            if spotify_svc.player is not None:
+                await spotify_svc.maybe_dispatch_next(force=False)
+            await _broadcast_queue()
+            return {"item": item.to_dict(), "revision": room_state.queueRevision}
+
+        if body.action == "reject":
+            _enforce(member, "queue:reject", item=item)
+            room_state.remove_queue_item(item_id)
+            await _broadcast_queue()
+            return {"ok": True, "revision": room_state.queueRevision}
+
+        if body.action == "play_next":
+            _enforce(member, "queue:play_next", item=item)
+            moved = room_state.play_next_queue_item(item_id, actor_id=member.memberId)
+            if moved is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Track cannot be moved to Play Next",
+                )
+            await _broadcast_queue()
+            return {"item": moved.to_dict(), "revision": room_state.queueRevision}
+
+        if body.action == "move":
+            if body.targetIndex is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="targetIndex is required for move",
+                )
+            _enforce(member, "queue:move", item=item)
+            moved = room_state.move_queue_item(
+                item_id, body.targetIndex, actor_id=member.memberId
+            )
+            if moved is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Track cannot be moved",
+                )
+            await _broadcast_queue()
+            return {"item": moved.to_dict(), "revision": room_state.queueRevision}
+
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported action")
+
+    @app.post("/api/queue/{item_id}/approve")
+    async def approve_queue_item(
+        item_id: str,
+        member: Member = Depends(_extract_member),
+    ) -> dict[str, Any]:
+        item = room_state.get_queue_item(item_id)
+        if item is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Queue item not found")
+        _enforce(member, "queue:approve", item=item)
+        room_state.approve_queue_item(item_id, member.memberId)
         if spotify_svc.player is not None:
-            dispatched = [i for i in room_state.queue if i.status == "dispatched"]
-            if dispatched:
-                try:
-                    await spotify_svc.set_queue(dispatched)
-                except Exception as exc:
-                    logger.warning("Failed to sync reordered queue to Spotify Connect: %s", exc)
-        await broadcaster.broadcast("queue_updated", [i.to_dict() for i in room_state.queue])
-        return {"queue": [i.to_dict() for i in room_state.queue]}
+            await spotify_svc.maybe_dispatch_next(force=False)
+        await _broadcast_queue()
+        return {"item": item.to_dict(), "revision": room_state.queueRevision}
+
+    @app.delete("/api/queue/{item_id}")
+    async def delete_queue_item(
+        item_id: str,
+        member: Member = Depends(_extract_member),
+    ) -> dict[str, Any]:
+        item = room_state.get_queue_item(item_id)
+        if item is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Queue item not found")
+        _enforce(member, "queue:delete", item=item)
+        removed = room_state.remove_queue_item(item_id)
+        if removed is not None and removed.status == "locked" and spotify_svc.player is not None:
+            try:
+                await spotify_svc.remove_from_queue(removed.trackUri, uid=removed.connectUid)
+            except Exception as exc:
+                logger.warning(
+                    "Best-effort Spotify removal failed for locked track %s: %s",
+                    removed.trackUri,
+                    exc,
+                )
+        await _broadcast_queue()
+        return {"ok": True, "revision": room_state.queueRevision}
+
+    @app.delete("/api/queue")
+    async def clear_queue(
+        includePending: bool = Query(default=False),
+        member: Member = Depends(_extract_member),
+    ) -> dict[str, Any]:
+        _enforce(member, "queue:clear")
+        removed = room_state.clear_queue(include_pending=includePending)
+        await _broadcast_queue()
+        return {"ok": True, "removed": removed, "revision": room_state.queueRevision}
 
     @app.post("/api/playback/vote-skip")
     async def vote_skip(member: Member = Depends(_extract_member)) -> dict[str, Any]:
-        if not room_state.is_privileged(member) and room_state.permissions.allowGuestSkip == "none":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Guest skip voting is disabled",
-            )
+        _enforce(member, "playback:vote_skip")
         should_skip, votes, required = room_state.register_skip_vote(member)
         if should_skip:
             room_state.nowPlaying.skipVotes.clear()
@@ -441,16 +696,7 @@ def create_app(
         body: PlaybackActionRequest | None = None,
         member: Member = Depends(_extract_member),
     ) -> dict[str, Any]:
-        if not room_state.is_privileged(member):
-            allowed = (
-                (action == "volume" and room_state.permissions.allowGuestVolume)
-                or (action == "next" and room_state.permissions.allowGuestSkip == "anyone")
-            )
-            if not allowed:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Playback control requires host or co-host privileges",
-                )
+        _enforce(member, "playback:control", playback_action=action)
 
         value: int | None = None
         if body is not None:
@@ -476,7 +722,8 @@ def create_app(
         return {"ok": True, "nowPlaying": room_state.nowPlaying.to_dict()}
 
     @app.get("/api/devices")
-    async def get_devices() -> dict[str, Any]:
+    async def get_devices(member: Member = Depends(_extract_member)) -> dict[str, Any]:
+        _enforce(member, "queue:read")
         return {
             "activeDeviceId": room_state.activeDeviceId,
             "activeDeviceName": room_state.activeDeviceName,
@@ -486,8 +733,9 @@ def create_app(
     @app.post("/api/devices/{device_id}")
     async def select_device(
         device_id: str,
-        _member: Member = Depends(_require_privileged),
+        member: Member = Depends(_extract_member),
     ) -> dict[str, Any]:
+        _enforce(member, "device:select")
         if spotify_svc.player is None:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -504,8 +752,9 @@ def create_app(
     @app.patch("/api/permissions")
     async def patch_permissions(
         body: PermissionsPatchRequest,
-        _member: Member = Depends(_require_privileged),
+        member: Member = Depends(_extract_member),
     ) -> dict[str, Any]:
+        _enforce(member, "permissions:update")
         updates = body.model_dump(exclude_none=True)
         for key, val in updates.items():
             setattr(room_state.permissions, key, val)
@@ -516,31 +765,38 @@ def create_app(
     @app.post("/api/members/{member_id}/{action}")
     async def manage_member(
         member_id: str,
-        action: Literal["promote", "demote", "kick", "ban"],
-        actor: Member = Depends(_require_privileged),
+        action: Literal["promote", "demote", "kick", "ban", "mute", "unmute"],
+        actor: Member = Depends(_extract_member),
     ) -> dict[str, Any]:
         target = room_state.members.get(member_id)
-        if target is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Member not found")
-        if target.role == "host":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Cannot modify the room host",
-            )
-        if action in ("promote", "demote"):
-            if actor.role != "host":
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Only the host can promote or demote members",
-                )
-            target.role = "cohost" if action == "promote" else "guest"
+        action_map: dict[str, AuthzAction] = {
+            "promote": "member:promote",
+            "demote": "member:demote",
+            "kick": "member:kick",
+            "ban": "member:ban",
+            "mute": "member:mute",
+            "unmute": "member:unmute",
+        }
+        _enforce(actor, action_map[action], target_member=target)
+        assert target is not None
+
+        if action == "promote":
+            target.role = "cohost"
+        elif action == "demote":
+            target.role = "guest"
         elif action == "kick":
             room_state.members.pop(member_id, None)
         elif action == "ban":
             target.isBanned = True
+        elif action == "mute":
+            target.isMuted = True
+        elif action == "unmute":
+            target.isMuted = False
 
         members_snapshot = room_state.snapshot()["members"]
         await broadcaster.broadcast("members_updated", members_snapshot)
+        if action in ("promote", "demote"):
+            await _broadcast_queue()
         return {"ok": True, "members": members_snapshot}
 
     return app
