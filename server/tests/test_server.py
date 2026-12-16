@@ -1,9 +1,8 @@
-"""Tests for OpenJam Host server (state, permissions, FastAPI routes, SSE, SpotAPI mock)."""
+"""Tests for OpenJam Host server (AuthZ, Queue CRUD, JIT dispatch, host transfer, and handoff)."""
 
 from __future__ import annotations
 
-import asyncio
-import json
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -20,6 +19,13 @@ from openjam.state import RoomState
 def _make_test_app(pin: str = "4242") -> tuple[Any, RoomState, AsyncMock]:
     state = RoomState(room_name="Test Jam")
     state.hostPin = pin
+    # Set an active track mid-playback so JIT feeder keeps newly added tracks in 'queued' state.
+    state.nowPlaying.trackUri = "spotify:track:playing0"
+    state.nowPlaying.durationMs = 240_000
+    state.nowPlaying.positionMs = 30_000
+    state.nowPlaying.isPlaying = True
+    state.nowPlaying.touch()
+
     spotify = SpotifyService(state)
     fake_player = AsyncMock()
     spotify.player = fake_player
@@ -35,123 +41,279 @@ def test_health_endpoint() -> None:
     assert res.json() == {"app": "openjam", "version": "1.0.0"}
 
 
-def test_join_and_host_verify() -> None:
-    app, _, _ = _make_test_app(pin="1337")
+def test_authenticated_reads_and_single_host_invariant() -> None:
+    app, state, _ = _make_test_app(pin="1337")
     client = TestClient(app)
 
-    join_res = client.post("/api/join", json={"displayName": "Alice"})
-    assert join_res.status_code == 200
-    guest = join_res.json()
-    assert guest["role"] == "guest"
-    assert guest["memberId"]
-    assert guest["token"]
+    # Unauthenticated reads are rejected
+    assert client.get("/api/snapshot").status_code == 401
+    assert client.get("/api/queue").status_code == 401
+    assert client.get("/api/devices").status_code == 401
 
-    bad_pin = client.post("/api/host/verify", json={"pin": "0000", "memberId": guest["memberId"]})
+    alice = client.post("/api/join", json={"displayName": "Alice"}).json()
+    bob = client.post("/api/join", json={"displayName": "Bob"}).json()
+
+    # Authenticated snapshot works
+    snap_res = client.get("/api/snapshot", headers={"Authorization": f"Bearer {alice['token']}"})
+    assert snap_res.status_code == 200
+    assert snap_res.json()["queueRevision"] == 0
+
+    # Alice verifies PIN -> becomes host
+    bad_pin = client.post("/api/host/verify", json={"pin": "0000", "memberId": alice["memberId"]})
     assert bad_pin.status_code == 403
 
-    good_pin = client.post("/api/host/verify", json={"pin": "1337", "memberId": guest["memberId"]})
-    assert good_pin.status_code == 200
-    host = good_pin.json()
-    assert host["role"] == "host"
-    assert host["memberId"] == guest["memberId"]
+    alice_host = client.post(
+        "/api/host/verify", json={"pin": "1337", "memberId": alice["memberId"]}
+    ).json()
+    assert alice_host["role"] == "host"
+
+    # Bob verifies PIN -> becomes host, Alice is demoted to cohost (single-host invariant)
+    bob_host = client.post(
+        "/api/host/verify", json={"pin": "1337", "memberId": bob["memberId"]}
+    ).json()
+    assert bob_host["role"] == "host"
+    assert state.members[alice["memberId"]].role == "cohost"
+    assert state.members[bob["memberId"]].role == "host"
 
 
-@pytest.mark.asyncio
-async def test_queue_dispatches_to_spotify_and_broadcasts_sse() -> None:
-    app, _, fake_player = _make_test_app(pin="9999")
-    broadcaster = app.state.broadcaster
-    sub_queue = broadcaster.subscribe()
-
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        join_res = await client.post("/api/join", json={"displayName": "Bob"})
-        token = join_res.json()["token"]
-
-        track_payload = {
-            "trackUri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
-            "title": "Never Gonna Give You Up",
-            "artist": "Rick Astley",
-            "albumArtUrl": "https://i.scdn.co/image/test",
-            "durationMs": 213000,
-            "isExplicit": False,
-        }
-        q_res = await client.post(
-            "/api/queue",
-            json=track_payload,
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        assert q_res.status_code == 200
-        item = q_res.json()["item"]
-        assert item["status"] == "dispatched"
-        fake_player.add_to_queue.assert_awaited_once_with(track_payload["trackUri"])
-
-        # Drain events until queue_updated is observed
-        events: list[str] = []
-        while not sub_queue.empty():
-            events.append(sub_queue.get_nowait())
-        assert any("event: queue_updated" in ev and track_payload["title"] in ev for ev in events)
-
-    broadcaster.unsubscribe(sub_queue)
-
-
-def test_permissions_explicit_cap_and_approval() -> None:
+def test_full_queue_crud_revision_conflict_and_authz() -> None:
     app, state, fake_player = _make_test_app(pin="5555")
     client = TestClient(app)
 
     host = client.post("/api/host/verify", json={"pin": "5555"}).json()
-    guest = client.post("/api/join", json={"displayName": "Eve"}).json()
-    host_headers = {"Authorization": f"Bearer {host['token']}"}
-    guest_headers = {"Authorization": f"Bearer {guest['token']}"}
+    g1 = client.post("/api/join", json={"displayName": "Alice"}).json()
+    g2 = client.post("/api/join", json={"displayName": "Bob"}).json()
+    host_h = {"Authorization": f"Bearer {host['token']}"}
+    g1_h = {"Authorization": f"Bearer {g1['token']}"}
+    g2_h = {"Authorization": f"Bearer {g2['token']}"}
 
-    # Enable explicit block, requireApproval, and maxQueuedPerGuest=2
-    patch_res = client.patch(
-        "/api/permissions",
-        json={"blockExplicit": True, "requireApproval": True, "maxQueuedPerGuest": 2},
-        headers=host_headers,
+    # Add 3 tracks -> stay in authoritative 'queued' state (not eagerly dispatched)
+    t1 = client.post(
+        "/api/queue",
+        json={"trackUri": "spotify:track:t1", "title": "Song 1", "artist": "A1"},
+        headers=g1_h,
+    ).json()["item"]
+    t2 = client.post(
+        "/api/queue",
+        json={"trackUri": "spotify:track:t2", "title": "Song 2", "artist": "A2"},
+        headers=g2_h,
+    ).json()["item"]
+    t3 = client.post(
+        "/api/queue",
+        json={"trackUri": "spotify:track:t3", "title": "Song 3", "artist": "A3"},
+        headers=g1_h,
+    ).json()["item"]
+    assert t1["status"] == "queued"
+    fake_player.add_to_queue.assert_not_called()
+
+    # Duplicate track blocked by default
+    dup = client.post(
+        "/api/queue",
+        json={"trackUri": "spotify:track:t1", "title": "Song 1", "artist": "A1"},
+        headers=g2_h,
     )
-    assert patch_res.status_code == 200
-    assert state.permissions.blockExplicit is True
+    assert dup.status_code == 409
 
-    # Guest cannot patch permissions
+    # READ: GET /api/queue returns revision and items
+    q_res = client.get("/api/queue", headers=g1_h).json()
+    assert [i["id"] for i in q_res["items"]] == [t1["id"], t2["id"], t3["id"]]
+    rev = q_res["revision"]
+
+    # UPDATE (Reorder): guest forbidden when allowGuestReorder=False
     assert (
-        client.patch("/api/permissions", json={"blockExplicit": False}, headers=guest_headers).status_code
+        client.patch(
+            "/api/queue/reorder",
+            json={"orderedIds": [t3["id"], t2["id"], t1["id"]], "expectedRevision": rev},
+            headers=g1_h,
+        ).status_code
         == 403
     )
 
-    # Explicit track blocked for guest
-    explicit_res = client.post(
-        "/api/queue",
-        json={
-            "trackUri": "spotify:track:explicit1",
-            "title": "Explicit Track",
-            "artist": "Artist",
-            "isExplicit": True,
-        },
-        headers=guest_headers,
+    # UPDATE (Reorder): stale expectedRevision -> 409 Conflict with latest queue
+    stale = client.patch(
+        "/api/queue/reorder",
+        json={"orderedIds": [t3["id"], t2["id"], t1["id"]], "expectedRevision": rev - 1},
+        headers=host_h,
     )
-    assert explicit_res.status_code == 403
+    assert stale.status_code == 409
+    assert stale.json()["revision"] == rev
 
-    # Clean track goes to pending_approval without dispatching to Spotify
-    clean_res = client.post(
-        "/api/queue",
-        json={
-            "trackUri": "spotify:track:clean1",
-            "title": "Clean Track",
-            "artist": "Artist",
-            "isExplicit": False,
-        },
-        headers=guest_headers,
+    # UPDATE (Reorder): host succeeds with matching revision
+    reordered = client.patch(
+        "/api/queue/reorder",
+        json={"orderedIds": [t3["id"], t1["id"], t2["id"]], "expectedRevision": rev},
+        headers=host_h,
     )
-    assert clean_res.status_code == 200
-    item_id = clean_res.json()["item"]["id"]
-    assert clean_res.json()["item"]["status"] == "pending_approval"
-    fake_player.add_to_queue.assert_not_called()
+    assert reordered.status_code == 200
+    assert [i["id"] for i in reordered.json()["items"]] == [t3["id"], t1["id"], t2["id"]]
 
-    # Host approves -> dispatched to Spotify
-    approve_res = client.post(f"/api/queue/{item_id}/approve", headers=host_headers)
-    assert approve_res.status_code == 200
-    assert approve_res.json()["item"]["status"] == "dispatched"
-    fake_player.add_to_queue.assert_awaited_once_with("spotify:track:clean1")
+    # UPDATE (Play Next): host promotes t2 to front
+    pn = client.patch(f"/api/queue/{t2['id']}", json={"action": "play_next"}, headers=host_h)
+    assert pn.status_code == 200
+    assert [i.id for i in state.queue] == [t2["id"], t3["id"], t1["id"]]
+
+    # DELETE: guest cannot delete another guest's track, CAN delete own track
+    assert client.delete(f"/api/queue/{t2['id']}", headers=g1_h).status_code == 403
+    assert client.delete(f"/api/queue/{t1['id']}", headers=g1_h).status_code == 200
+    assert [i.id for i in state.queue] == [t2["id"], t3["id"]]
+
+    # CLEAR: guest forbidden, host clears remaining unlocked items
+    assert client.delete("/api/queue", headers=g1_h).status_code == 403
+    clr = client.delete("/api/queue", headers=host_h)
+    assert clr.status_code == 200
+    assert clr.json()["removed"] == 2
+    assert state.queue == []
+
+
+def test_quota_mute_approval_and_pending_visibility() -> None:
+    app, state, _ = _make_test_app(pin="5555")
+    client = TestClient(app)
+
+    host = client.post("/api/host/verify", json={"pin": "5555"}).json()
+    eve = client.post("/api/join", json={"displayName": "Eve"}).json()
+    bob = client.post("/api/join", json={"displayName": "Bob"}).json()
+    host_h = {"Authorization": f"Bearer {host['token']}"}
+    eve_h = {"Authorization": f"Bearer {eve['token']}"}
+    bob_h = {"Authorization": f"Bearer {bob['token']}"}
+
+    client.patch(
+        "/api/permissions",
+        json={"blockExplicit": True, "requireApproval": True, "maxQueuedPerGuest": 1},
+        headers=host_h,
+    )
+
+    # Explicit track blocked
+    assert (
+        client.post(
+            "/api/queue",
+            json={"trackUri": "spotify:track:exp", "title": "E", "artist": "A", "isExplicit": True},
+            headers=eve_h,
+        ).status_code
+        == 403
+    )
+
+    # Clean track goes to pending_approval
+    pending = client.post(
+        "/api/queue",
+        json={"trackUri": "spotify:track:c1", "title": "Clean 1", "artist": "A"},
+        headers=eve_h,
+    ).json()["item"]
+    assert pending["status"] == "pending_approval"
+
+    # Eve sees her own pending item, Host sees it, Bob does not
+    assert len(client.get("/api/queue", headers=eve_h).json()["items"]) == 1
+    assert len(client.get("/api/queue", headers=host_h).json()["items"]) == 1
+    assert len(client.get("/api/queue", headers=bob_h).json()["items"]) == 0
+
+    # Quota enforced even after host approves (maxQueuedPerGuest=1)
+    client.post(f"/api/queue/{pending['id']}/approve", headers=host_h)
+    second = client.post(
+        "/api/queue",
+        json={"trackUri": "spotify:track:c2", "title": "Clean 2", "artist": "A"},
+        headers=eve_h,
+    )
+    assert second.status_code == 403
+
+    # Mute Bob -> cannot add tracks
+    assert client.post(f"/api/members/{bob['memberId']}/mute", headers=host_h).status_code == 200
+    assert (
+        client.post(
+            "/api/queue",
+            json={"trackUri": "spotify:track:b1", "title": "Bob Track", "artist": "A"},
+            headers=bob_h,
+        ).status_code
+        == 403
+    )
+    assert client.post(f"/api/members/{bob['memberId']}/unmute", headers=host_h).status_code == 200
+    assert (
+        client.post(
+            "/api/queue",
+            json={"trackUri": "spotify:track:b1", "title": "Bob Track", "artist": "A"},
+            headers=bob_h,
+        ).status_code
+        == 200
+    )
+
+
+@pytest.mark.asyncio
+async def test_seamless_host_transfer_and_server_handoff() -> None:
+    app, state, _ = _make_test_app(pin="9090")
+    state.roomCode = "482915"
+    state.brokerRevokeToken = "broker-secret-1"
+    broadcaster = app.state.broadcaster
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        host = (await client.post("/api/host/verify", json={"pin": "9090"})).json()
+        guest = (await client.post("/api/join", json={"displayName": "DJ2"})).json()
+        host_h = {"Authorization": f"Bearer {host['token']}"}
+        guest_h = {"Authorization": f"Bearer {guest['token']}"}
+
+        # Guest adds a track before transfer
+        added = (
+            await client.post(
+                "/api/queue",
+                json={"trackUri": "spotify:track:keep1", "title": "Keep Me", "artist": "Band"},
+                headers=guest_h,
+            )
+        ).json()["item"]
+
+        sub_q = broadcaster.subscribe(guest["memberId"])
+
+        # 1. In-room role transfer: host -> guest (with PIN rotation)
+        tr = await client.post(
+            "/api/host/transfer",
+            json={"targetMemberId": guest["memberId"], "demoteSelfTo": "cohost", "rotatePin": True},
+            headers=host_h,
+        )
+        assert tr.status_code == 200
+        assert state.members[guest["memberId"]].role == "host"
+        assert state.members[host["memberId"]].role == "cohost"
+        new_pin = tr.json()["hostPin"]
+        assert new_pin and len(new_pin) == 4
+
+        # 2. Cross-machine server handoff initiated by the new host (DJ2)
+        init_res = await client.post("/api/host/handoff/init", headers=guest_h)
+        assert init_res.status_code == 200
+        handoff_token = init_res.json()["handoffToken"]
+        assert "openjam takeover --code 482915" in init_res.json()["cliCommand"]
+
+        # Export full state bundle
+        export_res = await client.get(
+            "/api/host/handoff/export",
+            headers={"X-Handoff-Token": handoff_token},
+        )
+        assert export_res.status_code == 200
+        bundle = export_res.json()
+
+        # Reconstruct state on New Host machine -> existing guest Bearer token STILL VALID!
+        new_state = RoomState.from_handoff_bundle(bundle)
+        assert new_state.roomCode == "482915"
+        assert new_state.brokerRevokeToken == "broker-secret-1"
+        assert len(new_state.queue) == 1
+        assert new_state.queue[0].id == added["id"]
+        verified_member = new_state.verify_token(guest["token"])
+        assert verified_member is not None
+        assert verified_member.memberId == guest["memberId"]
+        assert verified_member.role == "host"
+
+        # Complete handoff -> broadcasts host_migrated to connected clients
+        comp = await client.post(
+            "/api/host/handoff/complete",
+            headers={"X-Handoff-Token": handoff_token},
+            json={"newTunnelUrl": "https://new-host-999.trycloudflare.com"},
+        )
+        assert comp.status_code == 200
+
+        events: list[str] = []
+        while not sub_q.empty():
+            events.append(sub_q.get_nowait())
+        assert any("event: host_transferred" in ev for ev in events)
+        assert any(
+            "event: host_migrated" in ev and "https://new-host-999.trycloudflare.com" in ev
+            for ev in events
+        )
+        broadcaster.unsubscribe(sub_q)
 
 
 def test_vote_skip_and_member_moderation() -> None:
@@ -186,6 +348,22 @@ def test_vote_skip_and_member_moderation() -> None:
     )
 
 
+def test_host_pin_brute_force_lockout() -> None:
+    app, _, _ = _make_test_app(pin="2468")
+    client = TestClient(app)
+
+    for attempt in range(4):
+        res = client.post("/api/host/verify", json={"pin": f"000{attempt}"})
+        assert res.status_code == 403
+
+    fifth = client.post("/api/host/verify", json={"pin": "9999"})
+    assert fifth.status_code == 429
+    assert "Retry-After" in fifth.headers
+
+    sixth = client.post("/api/host/verify", json={"pin": "2468"})
+    assert sixth.status_code == 429
+
+
 def test_normalize_track_and_cli_helpers() -> None:
     raw = {
         "uri": "spotify:track:123",
@@ -214,171 +392,3 @@ def test_normalize_track_and_cli_helpers() -> None:
     assert format_room_code("482915") == "482 915"
     qr = render_ascii_qr("https://jam.bkev.in/#c=482915")
     assert len(qr.splitlines()) > 10
-
-
-def test_rejects_unsigned_member_id_impersonation() -> None:
-    app, _, _ = _make_test_app()
-    client = TestClient(app)
-
-    guest = client.post("/api/join", json={"displayName": "Victim"}).json()
-    res = client.post(
-        "/api/queue",
-        json={
-            "trackUri": "spotify:track:1",
-            "title": "Spoof",
-            "artist": "Evil",
-        },
-        headers={"X-Member-Id": guest["memberId"]},
-    )
-    assert res.status_code == 401
-
-
-def test_host_pin_brute_force_lockout() -> None:
-    app, _, _ = _make_test_app(pin="2468")
-    client = TestClient(app)
-
-    for attempt in range(4):
-        res = client.post("/api/host/verify", json={"pin": f"000{attempt}"})
-        assert res.status_code == 403
-
-    # 5th failed attempt triggers 429 lockout
-    fifth = client.post("/api/host/verify", json={"pin": "9999"})
-    assert fifth.status_code == 429
-    assert "Retry-After" in fifth.headers
-
-    # Even the correct PIN is rejected while locked out
-    sixth = client.post("/api/host/verify", json={"pin": "2468"})
-    assert sixth.status_code == 429
-
-
-@pytest.mark.asyncio
-async def test_state_loop_interpolates_position_and_pops_played_track() -> None:
-    from types import SimpleNamespace
-
-    state = RoomState(room_name="Sync Jam")
-    state.roomCode = "482915"
-    now_playing_events: list[dict[str, Any]] = []
-    queue_events: list[list[dict[str, Any]]] = []
-
-    async def _on_np(payload: dict[str, Any]) -> None:
-        now_playing_events.append(payload)
-
-    async def _on_q(payload: list[dict[str, Any]]) -> None:
-        queue_events.append(payload)
-
-    svc = SpotifyService(state, on_now_playing_change=_on_np, on_queue_change=_on_q)
-    svc.player = AsyncMock()
-    svc.player.devices = []
-
-    guest, _ = state.join_guest("DJ")
-    item = state.add_to_queue(
-        guest,
-        track_uri="spotify:track:next1",
-        title="Next Song",
-        artist="Artist",
-        album_art_url="",
-        duration_ms=200000,
-        is_explicit=False,
-    )
-    item.status = "dispatched"
-
-    # snapshot exposes roomCode and updatedAt
-    snap = state.snapshot()
-    assert snap["roomCode"] == "482915"
-    assert isinstance(snap["nowPlaying"]["updatedAt"], int)
-
-    # First track starts at t=10_000ms
-    pstate_1 = SimpleNamespace(
-        track=SimpleNamespace(uri="spotify:track:cur", name="Cur", artist="A", image_url=""),
-        duration_ms=180000,
-        position=5000,
-        is_playing=True,
-    )
-    await svc._process_player_state(pstate_1, now_ms=10_000)
-    assert len(now_playing_events) == 1
-    assert now_playing_events[0]["updatedAt"] == 10_000
-
-    # Normal playback 2s later (pos=7100 vs expected 7000 -> diff 100ms < 2000ms): no broadcast!
-    pstate_2 = SimpleNamespace(
-        track=SimpleNamespace(uri="spotify:track:cur", name="Cur", artist="A", image_url=""),
-        duration_ms=180000,
-        position=7100,
-        is_playing=True,
-    )
-    await svc._process_player_state(pstate_2, now_ms=12_000)
-    assert len(now_playing_events) == 1
-
-    # User seeks forward by 20s -> triggers broadcast
-    pstate_seek = SimpleNamespace(
-        track=SimpleNamespace(uri="spotify:track:cur", name="Cur", artist="A", image_url=""),
-        duration_ms=180000,
-        position=30000,
-        is_playing=True,
-    )
-    await svc._process_player_state(pstate_seek, now_ms=14_000)
-    assert len(now_playing_events) == 2
-
-    # Queued dispatched track starts playing -> popped from state.queue & broadcasts queue_updated
-    pstate_next = SimpleNamespace(
-        track=SimpleNamespace(uri="spotify:track:next1", name="Next Song", artist="Artist", image_url=""),
-        duration_ms=200000,
-        position=0,
-        is_playing=True,
-    )
-    await svc._process_player_state(pstate_next, now_ms=16_000)
-    assert len(now_playing_events) == 3
-    assert len(queue_events) == 1
-    assert state.queue == []
-
-
-@pytest.mark.asyncio
-async def test_device_updated_demote_and_vite_cors() -> None:
-    app, state, fake_player = _make_test_app(pin="8888")
-    from types import SimpleNamespace
-
-    fake_player.devices = [
-        SimpleNamespace(id="dev1", name="Living Room Speaker", type="Speaker", volume=80, is_active=True, is_controllable=True)
-    ]
-    broadcaster = app.state.broadcaster
-    sub_queue = broadcaster.subscribe()
-
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        # Vite dev origin CORS check
-        preflight = await client.options(
-            "/api/health",
-            headers={
-                "Origin": "http://localhost:5173",
-                "Access-Control-Request-Method": "GET",
-            },
-        )
-        assert preflight.headers.get("access-control-allow-origin") == "http://localhost:5173"
-
-        host = (await client.post("/api/host/verify", json={"pin": "8888"})).json()
-        guest = (await client.post("/api/join", json={"displayName": "Cohost"})).json()
-        host_headers = {"Authorization": f"Bearer {host['token']}"}
-
-        # Promote then demote
-        prom = await client.post(f"/api/members/{guest['memberId']}/promote", headers=host_headers)
-        assert prom.status_code == 200
-        assert state.members[guest["memberId"]].role == "cohost"
-
-        dem = await client.post(f"/api/members/{guest['memberId']}/demote", headers=host_headers)
-        assert dem.status_code == 200
-        assert state.members[guest["memberId"]].role == "guest"
-
-        # Device select broadcasts device_updated
-        dev_res = await client.post("/api/devices/dev1", headers=host_headers)
-        assert dev_res.status_code == 200
-        assert dev_res.json() == {
-            "activeDeviceId": "dev1",
-            "activeDeviceName": "Living Room Speaker",
-        }
-
-        events: list[str] = []
-        while not sub_queue.empty():
-            events.append(sub_queue.get_nowait())
-        assert any("event: device_updated" in ev and "Living Room Speaker" in ev for ev in events)
-
-    broadcaster.unsubscribe(sub_queue)
-

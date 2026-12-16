@@ -1,4 +1,4 @@
-"""Tests for TunnelManager lifecycle (URL parsing, register, heartbeat, revoke)."""
+"""Tests for TunnelManager lifecycle (register, takeover transfer, heartbeat, revoke)."""
 
 from __future__ import annotations
 
@@ -10,21 +10,11 @@ import pytest
 from openjam.tunnel import TunnelManager, TunnelRegistration
 
 
-@pytest.mark.asyncio
-async def test_tunnel_manager_register_and_revoke() -> None:
-    mgr = TunnelManager(port=8000, broker_url="https://jam.bkev.in")
-
+async def _make_fake_proc(tunnel_url: str) -> MagicMock:
     fake_proc = MagicMock()
     fake_proc.returncode = None
     fake_proc.terminate = MagicMock()
     fake_proc.wait = AsyncMock(return_value=0)
-
-    stderr_lines = [
-        b"2026-12-07T12:00:00Z INF +---------------------------------------------------+\n",
-        b"2026-12-07T12:00:00Z INF |  https://gentle-breeze-1234.trycloudflare.com      |\n",
-        b"",
-    ]
-    stdout_lines = [b""]
 
     async def _make_reader(lines: list[bytes]) -> asyncio.StreamReader:
         reader = asyncio.StreamReader()
@@ -34,8 +24,20 @@ async def test_tunnel_manager_register_and_revoke() -> None:
         reader.feed_eof()
         return reader
 
-    fake_proc.stderr = await _make_reader(stderr_lines)
-    fake_proc.stdout = await _make_reader(stdout_lines)
+    fake_proc.stderr = await _make_reader(
+        [
+            f"2026-12-07T12:00:00Z INF |  {tunnel_url}      |\n".encode(),
+            b"",
+        ]
+    )
+    fake_proc.stdout = await _make_reader([b""])
+    return fake_proc
+
+
+@pytest.mark.asyncio
+async def test_tunnel_manager_register_and_revoke() -> None:
+    mgr = TunnelManager(port=8000, broker_url="https://jam.bkev.in")
+    fake_proc = await _make_fake_proc("https://gentle-breeze-1234.trycloudflare.com")
 
     mock_client = AsyncMock()
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
@@ -77,4 +79,50 @@ async def test_tunnel_manager_register_and_revoke() -> None:
             "https://jam.bkev.in/api/register/482915",
             headers={"Authorization": "Bearer secret-revoke-token"},
         )
+        fake_proc.terminate.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_tunnel_manager_takeover_and_stop_without_revoke() -> None:
+    mgr = TunnelManager(port=8001, broker_url="https://jam.bkev.in")
+    fake_proc = await _make_fake_proc("https://new-host-5678.trycloudflare.com")
+
+    mock_client = AsyncMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+
+    health_resp = MagicMock(status_code=200)
+    health_resp.json.return_value = {"app": "openjam", "version": "1.0.0"}
+
+    transfer_resp = MagicMock(status_code=200, text="{}")
+    transfer_resp.json.return_value = {
+        "ok": True,
+        "code": "482915",
+        "tunnelUrl": "https://new-host-5678.trycloudflare.com",
+        "revokeToken": "rotated-revoke-token",
+        "expiresInSec": 7200,
+    }
+
+    mock_client.get = AsyncMock(return_value=health_resp)
+    mock_client.post = AsyncMock(return_value=transfer_resp)
+    mock_client.delete = AsyncMock()
+
+    with (
+        patch("asyncio.create_subprocess_exec", AsyncMock(return_value=fake_proc)),
+        patch("httpx.AsyncClient", return_value=mock_client),
+    ):
+        reg = await mgr.start_takeover("482915", "old-revoke-token", timeout_sec=5.0)
+        assert reg.code == "482915"
+        assert reg.tunnel_url == "https://new-host-5678.trycloudflare.com"
+        assert reg.revoke_token == "rotated-revoke-token"
+
+        mock_client.post.assert_awaited_once_with(
+            "https://jam.bkev.in/api/transfer/482915",
+            headers={"Authorization": "Bearer old-revoke-token"},
+            json={"tunnelUrl": "https://new-host-5678.trycloudflare.com"},
+        )
+
+        # Stopping with revoke=False must NOT delete the room code on the broker
+        await mgr.stop(revoke=False)
+        mock_client.delete.assert_not_awaited()
         fake_proc.terminate.assert_called_once()
