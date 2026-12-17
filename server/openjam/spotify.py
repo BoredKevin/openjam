@@ -197,7 +197,7 @@ class SpotifyService:
                 await asyncio.to_thread(saved.save, cookie)
                 self.client = await saved.open()
             except Exception as exc:
-                logger.warning("Spotify authentication failed: %s", exc)
+                logger.warning("Spotify authentication failed: %s", exc, exc_info=logger.isEnabledFor(logging.DEBUG))
                 return False
         else:
             saved_for_login: SavedSession | None = saved
@@ -218,7 +218,7 @@ class SpotifyService:
                     self.client = await saved.open()
                 except Exception as exc:
                     if not interactive:
-                        logger.warning("Spotify authentication failed: %s", exc)
+                        logger.warning("Spotify authentication failed: %s", exc, exc_info=logger.isEnabledFor(logging.DEBUG))
                         return False
                     logger.info("Saved session open failed (%s); launching browser login...", exc)
             elif not interactive:
@@ -231,7 +231,7 @@ class SpotifyService:
                 try:
                     self.client = await _browser_login_with_fallback(saved_for_login)
                 except Exception as login_exc:
-                    logger.warning("Spotify browser login unavailable: %s", login_exc)
+                    logger.warning("Spotify browser login unavailable: %s", login_exc, exc_info=logger.isEnabledFor(logging.DEBUG))
                     if sys.stdin.isatty():
                         try:
                             pasted = input(
@@ -254,7 +254,9 @@ class SpotifyService:
         logger.info("Spotify authenticated; starting Spotify Connect...")
         try:
             self.player = Player(self.client)
+            logger.debug("SpotAPI Player instantiated: %r", self.player)
             self.player.add_listener("state_update", self._on_player_state_update)
+            logger.debug("Registered state_update listener on SpotAPI Player")
             self._player_task = asyncio.create_task(self.player.start(reconnect=True))
             ready_task = asyncio.create_task(self.player.wait_until_ready())
             done, _ = await asyncio.wait(
@@ -278,7 +280,7 @@ class SpotifyService:
             devices = getattr(self.player, "devices", None) or []
             logger.info("Spotify Connect ready (%d device(s) found).", len(devices))
         except Exception as exc:
-            logger.warning("SpotAPI Connect player startup failed: %s", exc)
+            logger.warning("SpotAPI Connect player startup failed: %s", exc, exc_info=logger.isEnabledFor(logging.DEBUG))
             await self.close()
             return False
 
@@ -499,7 +501,7 @@ class SpotifyService:
         try:
             await self.player.add_to_queue(candidate.trackUri)
         except Exception as exc:
-            logger.warning("JIT dispatch failed for %s: %s", candidate.trackUri, exc)
+            logger.warning("JIT dispatch failed for %s: %s", candidate.trackUri, exc, exc_info=logger.isEnabledFor(logging.DEBUG))
             return None
 
         locked = self.state.mark_item_locked(candidate.id)
@@ -718,7 +720,7 @@ class SpotifyService:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    logger.warning("Player refresh failed (%s); using cached state", exc)
+                    logger.warning("Player refresh failed (%s); using cached state", exc, exc_info=logger.isEnabledFor(logging.DEBUG))
                 if pstate is None:
                     pstate = getattr(self.player, "state", None)
                 if pstate is not None:
@@ -727,6 +729,6 @@ class SpotifyService:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        logger.warning("Player state processing error: %s", exc)
+                        logger.warning("Player state processing error: %s", exc, exc_info=logger.isEnabledFor(logging.DEBUG))
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._refresh_event.wait(), timeout=2.0)

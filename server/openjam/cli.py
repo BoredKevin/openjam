@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import io
 import logging
+import os
 import signal
 import sys
 
@@ -57,6 +58,7 @@ async def _run_host_lifecycle(
     no_tunnel: bool,
     no_spotify: bool,
     broker_url: str,
+    debug: bool = False,
     takeover_code: str | None = None,
     takeover_old_tunnel: str | None = None,
     takeover_handoff_token: str | None = None,
@@ -83,7 +85,7 @@ async def _run_host_lifecycle(
         app,
         host="127.0.0.1",
         port=port,
-        log_level="warning",
+        log_level="debug" if debug else "warning",
     )
     server = uvicorn.Server(config)
     # Handle signals ourselves so tunnel revocation completes before exit.
@@ -191,6 +193,7 @@ async def _run_start(
     no_spotify: bool,
     broker_url: str,
     room_name: str,
+    debug: bool = False,
 ) -> int:
     state = RoomState(room_name=room_name)
     return await _run_host_lifecycle(
@@ -199,6 +202,7 @@ async def _run_start(
         no_tunnel=no_tunnel,
         no_spotify=no_spotify,
         broker_url=broker_url,
+        debug=debug,
     )
 
 
@@ -211,6 +215,7 @@ async def _run_takeover(
     no_tunnel: bool,
     no_spotify: bool,
     broker_url: str,
+    debug: bool = False,
 ) -> int:
     cleaned_code = "".join(ch for ch in code if ch.isdigit())
     broker = broker_url.rstrip("/")
@@ -245,6 +250,7 @@ async def _run_takeover(
         no_tunnel=no_tunnel,
         no_spotify=no_spotify,
         broker_url=broker,
+        debug=debug,
         takeover_code=cleaned_code or state.roomCode,
         takeover_old_tunnel=source_tunnel,
         takeover_handoff_token=handoff_token.strip(),
@@ -277,6 +283,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="OpenJam Room",
         help="Room display name",
     )
+    start_p.add_argument(
+        "--debug",
+        action="store_true",
+        help="Enable verbose debug logging and full tracebacks (or set OPENJAM_DEBUG=1)",
+    )
 
     takeover_p = sub.add_parser(
         "takeover",
@@ -305,13 +316,41 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_BROKER_URL,
         help=f"Broker base URL (default: {DEFAULT_BROKER_URL})",
     )
+    takeover_p.add_argument(
+        "--debug",
+        action="store_true",
+        help="Enable verbose debug logging and full tracebacks (or set OPENJAM_DEBUG=1)",
+    )
     return parser
 
 
+def _configure_logging(debug: bool) -> None:
+    if debug:
+        logging.basicConfig(
+            level=logging.DEBUG,
+            format="%(asctime)s %(levelname)s %(name)s:%(lineno)d: %(message)s",
+            force=True,
+        )
+        logging.getLogger().setLevel(logging.DEBUG)
+        logger.debug("Debug mode enabled — verbose logging and tracebacks active.")
+    else:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(levelname)s %(name)s: %(message)s",
+            force=True,
+        )
+
+
+def _is_debug_enabled(flag: bool) -> bool:
+    env = os.environ.get("OPENJAM_DEBUG", "").strip().lower()
+    return flag or env in ("1", "true", "yes", "on")
+
+
 def main(argv: list[str] | None = None) -> int:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     parser = build_parser()
     args = parser.parse_args(argv)
+    debug = _is_debug_enabled(bool(getattr(args, "debug", False)))
+    _configure_logging(debug)
 
     if args.command == "start":
         try:
@@ -322,6 +361,7 @@ def main(argv: list[str] | None = None) -> int:
                     no_spotify=args.no_spotify,
                     broker_url=args.broker,
                     room_name=args.name,
+                    debug=debug,
                 )
             )
         except KeyboardInterrupt:
@@ -337,6 +377,7 @@ def main(argv: list[str] | None = None) -> int:
                     no_tunnel=args.no_tunnel,
                     no_spotify=args.no_spotify,
                     broker_url=args.broker,
+                    debug=debug,
                 )
             )
         except KeyboardInterrupt:

@@ -72,6 +72,8 @@ class TunnelManager:
                 if not line:
                     break
                 text = line.decode("utf-8", errors="replace").strip()
+                if text:
+                    logger.debug("[cloudflared] %s", text)
                 match = TRYCLOUDFLARE_URL_RE.search(text)
                 if match and not url_future.done():
                     url_future.set_result(match.group(0))
