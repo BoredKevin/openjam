@@ -43,8 +43,28 @@ import type {
   TrackResult,
 } from "./types/openjam";
 
-function stampNowPlaying(np: NowPlaying): NowPlaying {
-  return { ...np, receivedAt: Date.now() };
+interface ClockSyncState {
+  /** Estimated (serverTimeMs - localDateNowMs) in milliseconds. */
+  offsetMs: number;
+  bestRttMs: number;
+  samples: number;
+}
+
+function projectLivePositionMs(np: NowPlaying, nowLocalMs: number): number {
+  let pos = Math.max(0, np.positionMs);
+  if (np.isPlaying) {
+    const anchorMs = np.syncedAtLocalMs ?? np.updatedAt;
+    pos += Math.max(0, nowLocalMs - anchorMs);
+  }
+  return np.durationMs > 0 ? Math.min(np.durationMs, pos) : pos;
+}
+
+function sameSkipVotes(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 function normalizeQueueSegments(items: QueueItem[]): QueueItem[] {
@@ -96,9 +116,127 @@ export function App() {
   const toastTimerRef = useRef<number | null>(null);
   const lastReResolveAtRef = useRef<number>(0);
   const rejoiningRef = useRef<boolean>(false);
+  const clockSyncRef = useRef<ClockSyncState | null>(null);
+  const syncTimersRef = useRef<number[]>([]);
+  const syncInFlightRef = useRef<boolean>(false);
+  const lastBurstTrackRef = useRef<string | null>(null);
 
   snapshotRef.current = snapshot;
   sessionRef.current = session;
+
+  const updateClockOffset = useCallback(
+    (serverTimeMs: number, midpointLocalMs: number, rttMs: number) => {
+      if (!Number.isFinite(serverTimeMs) || serverTimeMs <= 0) return;
+      const sampleOffset = serverTimeMs - midpointLocalMs;
+      const prev = clockSyncRef.current;
+      if (!prev) {
+        clockSyncRef.current = {
+          offsetMs: sampleOffset,
+          bestRttMs: Math.max(10, rttMs),
+          samples: 1,
+        };
+        return;
+      }
+      // Accept immediately on large clock jump, otherwise ignore high-jitter spikes.
+      if (Math.abs(sampleOffset - prev.offsetMs) > 500) {
+        clockSyncRef.current = {
+          offsetMs: sampleOffset,
+          bestRttMs: Math.max(10, rttMs),
+          samples: prev.samples + 1,
+        };
+        return;
+      }
+      if (rttMs > prev.bestRttMs * 2.2 && prev.samples >= 2) {
+        return;
+      }
+      const alpha = rttMs <= prev.bestRttMs ? 0.5 : 0.25;
+      clockSyncRef.current = {
+        offsetMs: prev.offsetMs + (sampleOffset - prev.offsetMs) * alpha,
+        bestRttMs: Math.max(10, Math.min(prev.bestRttMs * 1.05, rttMs)),
+        samples: prev.samples + 1,
+      };
+    },
+    []
+  );
+
+  const anchorNowPlaying = useCallback(
+    (np: NowPlaying, serverTimeMs?: number, midpointLocalMs?: number): NowPlaying => {
+      const serverRef = serverTimeMs ?? np.serverTimeMs ?? np.updatedAt;
+      let syncedAtLocalMs: number;
+      if (midpointLocalMs !== undefined) {
+        // Direct RTT-measured HTTP response: map np.updatedAt relative to the midpoint.
+        syncedAtLocalMs = midpointLocalMs - (serverRef - np.updatedAt);
+      } else if (clockSyncRef.current) {
+        // Push frame (WS/SSE): convert host timestamp to client clock using calibrated offset.
+        syncedAtLocalMs = np.updatedAt - clockSyncRef.current.offsetMs;
+      } else {
+        // Fallback before first /api/sync completes: server projects positionMs to serverRef.
+        const ageMs = Math.max(0, serverRef - np.updatedAt);
+        syncedAtLocalMs = Date.now() - ageMs;
+      }
+      return { ...np, syncedAtLocalMs };
+    },
+    []
+  );
+
+  const clearSyncTimers = useCallback(() => {
+    for (const id of syncTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    syncTimersRef.current = [];
+  }, []);
+
+  const performHostSync = useCallback(
+    async (triggerRefresh = false) => {
+      const client = clientRef.current;
+      if (!client || syncInFlightRef.current) return;
+      syncInFlightRef.current = true;
+      try {
+        const { data, rttMs, midpointLocalMs } = await client.getSync(triggerRefresh);
+        if (clientRef.current !== client) return;
+        updateClockOffset(data.serverTimeMs, midpointLocalMs, rttMs);
+        const anchored = anchorNowPlaying(data.nowPlaying, data.serverTimeMs, midpointLocalMs);
+        const nowLocal = Date.now();
+        setSnapshot((prev) => {
+          if (!prev) return prev;
+          const cur = prev.nowPlaying;
+          const metadataChanged =
+            cur.trackUri !== anchored.trackUri ||
+            cur.isPlaying !== anchored.isPlaying ||
+            cur.durationMs !== anchored.durationMs ||
+            cur.title !== anchored.title ||
+            cur.artist !== anchored.artist ||
+            cur.albumArtUrl !== anchored.albumArtUrl ||
+            cur.volumePercent !== anchored.volumePercent ||
+            !sameSkipVotes(cur.skipVotes, anchored.skipVotes);
+          const curLive = projectLivePositionMs(cur, nowLocal);
+          const nextLive = projectLivePositionMs(anchored, nowLocal);
+          const driftMs = Math.abs(nextLive - curLive);
+          if (!metadataChanged && driftMs < 120) {
+            return prev;
+          }
+          return { ...prev, nowPlaying: anchored };
+        });
+      } catch {
+        // Best-effort sync; WS/SSE and subsequent syncs will recover.
+      } finally {
+        syncInFlightRef.current = false;
+      }
+    },
+    [anchorNowPlaying, updateClockOffset]
+  );
+
+  const scheduleSyncBurst = useCallback(
+    (delaysMs: number[], triggerRefresh = false) => {
+      clearSyncTimers();
+      syncTimersRef.current = delaysMs.map((delay, idx) =>
+        window.setTimeout(() => {
+          void performHostSync(triggerRefresh && idx < 2);
+        }, delay)
+      );
+    },
+    [clearSyncTimers, performHostSync]
+  );
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -252,11 +390,24 @@ export function App() {
     clientRef.current = client;
     let cancelled = false;
 
+    clockSyncRef.current = null;
+    lastBurstTrackRef.current = null;
+
+    const snapT0 = Date.now();
     void client
       .getSnapshot()
       .then((snap) => {
         if (cancelled) return;
-        setSnapshot((prev) => prev ?? { ...snap, nowPlaying: stampNowPlaying(snap.nowPlaying) });
+        const snapT1 = Date.now();
+        const rttMs = Math.max(0, snapT1 - snapT0);
+        const midpoint = snapT0 + rttMs / 2;
+        if (snap.serverTimeMs) {
+          updateClockOffset(snap.serverTimeMs, midpoint, rttMs);
+        }
+        const anchoredNp = anchorNowPlaying(snap.nowPlaying, snap.serverTimeMs, midpoint);
+        lastBurstTrackRef.current = anchoredNp.trackUri;
+        setSnapshot((prev) => prev ?? { ...snap, nowPlaying: anchoredNp });
+        scheduleSyncBurst([350, 1800], false);
       })
       .catch((err) => {
         if (cancelled) return;
@@ -271,16 +422,43 @@ export function App() {
         if (!cancelled) void handleAuthExpired(session);
       },
       onSnapshot: (snap) => {
-        setSnapshot({ ...snap, nowPlaying: stampNowPlaying(snap.nowPlaying) });
+        const prevTrack = snapshotRef.current?.nowPlaying.trackUri ?? null;
+        const anchoredNp = anchorNowPlaying(snap.nowPlaying, snap.serverTimeMs);
+        setSnapshot({ ...snap, nowPlaying: anchoredNp });
         const self = snap.members[session.memberId];
         if (self && self.role !== session.role) {
           const updated = { ...session, role: self.role };
           saveStoredSession(updated);
           setSession(updated);
         }
+        if (!clockSyncRef.current || prevTrack !== anchoredNp.trackUri) {
+          lastBurstTrackRef.current = anchoredNp.trackUri;
+          scheduleSyncBurst([350, 1800, 3800], prevTrack !== null && prevTrack !== anchoredNp.trackUri);
+        }
       },
-      onNowPlaying: (np) =>
-        setSnapshot((prev) => (prev ? { ...prev, nowPlaying: stampNowPlaying(np) } : prev)),
+      onNowPlaying: (np) => {
+        const prevNp = snapshotRef.current?.nowPlaying;
+        const anchoredNp = anchorNowPlaying(np, np.serverTimeMs);
+        const nowLocal = Date.now();
+        const trackChanged = prevNp ? prevNp.trackUri !== anchoredNp.trackUri : false;
+        const resumed = prevNp ? !prevNp.isPlaying && anchoredNp.isPlaying : false;
+        const jumped =
+          prevNp && !trackChanged
+            ? Math.abs(
+                projectLivePositionMs(anchoredNp, nowLocal) -
+                  projectLivePositionMs(prevNp, nowLocal)
+              ) >= 1000
+            : false;
+
+        setSnapshot((prev) => (prev ? { ...prev, nowPlaying: anchoredNp } : prev));
+
+        if (trackChanged) {
+          lastBurstTrackRef.current = anchoredNp.trackUri;
+          scheduleSyncBurst([800, 2200, 4500], true);
+        } else if (resumed || jumped) {
+          scheduleSyncBurst([750, 2100], true);
+        }
+      },
       onLyricsUpdated: (lyrics) =>
         setSnapshot((prev) => (prev ? { ...prev, lyrics } : prev)),
       onQueueUpdated: applyQueuePayload,
@@ -321,11 +499,40 @@ export function App() {
       },
     });
 
+    const onVisibilityChange = () => {
+      if (!document.hidden && !cancelled) {
+        void performHostSync(true);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    const driftInterval = window.setInterval(() => {
+      if (!cancelled && !document.hidden && snapshotRef.current?.nowPlaying.isPlaying) {
+        void performHostSync(false);
+      }
+    }, 15_000);
+
     return () => {
       cancelled = true;
+      clearSyncTimers();
+      window.clearInterval(driftInterval);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       unsubscribe();
     };
-  }, [session?.tunnelUrl, session?.token, session?.memberId, applyQueuePayload, handleAuthExpired, showToast, t]);
+  }, [
+    session?.tunnelUrl,
+    session?.token,
+    session?.memberId,
+    anchorNowPlaying,
+    applyQueuePayload,
+    clearSyncTimers,
+    handleAuthExpired,
+    performHostSync,
+    scheduleSyncBurst,
+    showToast,
+    t,
+    updateClockOffset,
+  ]);
 
   // Fallback seamless migration: if the current host drops offline, re-resolve roomCode via broker.
   useEffect(() => {
@@ -487,9 +694,9 @@ export function App() {
         if (!prev) return prev;
         const np = prev.nowPlaying;
         let nextNp = np;
-        const anchorMs = np.receivedAt ?? np.updatedAt;
+        const anchorMs = np.syncedAtLocalMs ?? np.updatedAt;
         if (action === "play") {
-          nextNp = { ...np, isPlaying: true, updatedAt: now, receivedAt: now };
+          nextNp = { ...np, isPlaying: true, syncedAtLocalMs: now };
         } else if (action === "pause") {
           const elapsed = np.isPlaying ? Math.max(0, now - anchorMs) : 0;
           const pausedPos =
@@ -498,25 +705,31 @@ export function App() {
             ...np,
             isPlaying: false,
             positionMs: pausedPos,
-            updatedAt: now,
-            receivedAt: now,
+            syncedAtLocalMs: now,
           };
         } else if (action === "seek" && payload?.positionMs !== undefined) {
-          nextNp = { ...np, positionMs: payload.positionMs, updatedAt: now, receivedAt: now };
+          nextNp = { ...np, positionMs: payload.positionMs, syncedAtLocalMs: now };
         } else if (action === "volume" && payload?.volumePercent !== undefined) {
           nextNp = { ...np, volumePercent: payload.volumePercent };
         } else if (action === "next") {
           nextNp = { ...np, skipVotes: [] };
         } else if (action === "prev") {
-          nextNp = { ...np, positionMs: 0, updatedAt: now, receivedAt: now };
+          nextNp = { ...np, positionMs: 0, syncedAtLocalMs: now };
         }
         return { ...prev, nowPlaying: nextNp };
       });
 
       try {
         const res = await clientRef.current.playbackAction(action, payload);
-        if (res.nowPlaying) {
-          setSnapshot((prev) => (prev ? { ...prev, nowPlaying: stampNowPlaying(res.nowPlaying) } : prev));
+        // Do not feed slow Spotify-API POST RTT into clockSyncRef; anchor with calibrated offset.
+        if (res.nowPlaying && action !== "next" && action !== "prev") {
+          const anchored = anchorNowPlaying(res.nowPlaying, res.serverTimeMs);
+          setSnapshot((prev) => (prev ? { ...prev, nowPlaying: anchored } : prev));
+        }
+        if (action === "next" || action === "prev") {
+          scheduleSyncBurst([750, 2100, 4200], true);
+        } else if (action === "seek" || action === "play") {
+          scheduleSyncBurst([700, 2000], true);
         }
       } catch (err) {
         if (prevNowPlaying) {
@@ -525,7 +738,7 @@ export function App() {
         showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
       }
     },
-    [showToast, t]
+    [anchorNowPlaying, scheduleSyncBurst, showToast, t]
   );
 
   const handleVoteSkip = useCallback(async () => {
@@ -548,14 +761,17 @@ export function App() {
 
     try {
       const res = await clientRef.current.voteSkip();
-      if (res.skipped) showToast(t("toastSkipped"));
+      if (res.skipped) {
+        showToast(t("toastSkipped"));
+        scheduleSyncBurst([750, 2100, 4200], true);
+      }
     } catch (err) {
       if (prevNowPlaying) {
         setSnapshot((prev) => (prev ? { ...prev, nowPlaying: prevNowPlaying } : prev));
       }
       showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
     }
-  }, [showToast, t]);
+  }, [scheduleSyncBurst, showToast, t]);
 
   const handleApprove = useCallback(
     async (itemId: string) => {

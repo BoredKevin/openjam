@@ -14,6 +14,7 @@ import type {
   Role,
   RoomSnapshot,
   StoredSession,
+  SyncResponse,
   TrackResult,
 } from "../types/openjam";
 
@@ -228,6 +229,26 @@ export class HostClient {
     );
   }
 
+  async getSync(refresh = false): Promise<{
+    data: SyncResponse;
+    rttMs: number;
+    midpointLocalMs: number;
+  }> {
+    const t0 = Date.now();
+    const data = await this.request<SyncResponse>(
+      refresh ? "/api/sync?refresh=1" : "/api/sync",
+      { method: "GET", cache: "no-store" },
+      true
+    );
+    const t1 = Date.now();
+    const rttMs = Math.max(0, t1 - t0);
+    return {
+      data,
+      rttMs,
+      midpointLocalMs: t0 + rttMs / 2,
+    };
+  }
+
   async getLyrics(): Promise<LyricsState> {
     return this.request<LyricsState>(
       "/api/lyrics",
@@ -364,7 +385,7 @@ export class HostClient {
   async playbackAction(
     action: "play" | "pause" | "next" | "prev" | "seek" | "volume",
     payload?: { positionMs?: number; volumePercent?: number }
-  ): Promise<{ ok: boolean; nowPlaying: NowPlaying }> {
+  ): Promise<{ ok: boolean; serverTimeMs?: number; nowPlaying: NowPlaying }> {
     return this.request(`/api/playback/${action}`, {
       method: "POST",
       body: payload ? JSON.stringify(payload) : undefined,

@@ -201,21 +201,45 @@ class NowPlaying:
     skipVotes: list[str] = field(default_factory=list)
     updatedAt: int = field(default_factory=lambda: int(time.time() * 1000))
 
-    def touch(self) -> None:
-        self.updatedAt = int(time.time() * 1000)
+    def live_position_ms(self, now_ms: int | None = None) -> int:
+        current_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        pos = max(0, int(self.positionMs))
+        if self.isPlaying and self.updatedAt > 0:
+            elapsed = max(0, current_ms - self.updatedAt)
+            pos += elapsed
+        if self.durationMs > 0:
+            pos = min(self.durationMs, pos)
+        return pos
 
-    def to_dict(self) -> dict[str, Any]:
+    def advance_to(self, now_ms: int | None = None) -> None:
+        current_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        self.positionMs = self.live_position_ms(current_ms)
+        self.updatedAt = current_ms
+
+    def touch(self, now_ms: int | None = None) -> None:
+        self.advance_to(now_ms)
+
+    def to_dict(self, *, now_ms: int | None = None, project: bool = True) -> dict[str, Any]:
+        if project:
+            current_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+            pos = self.live_position_ms(current_ms)
+            updated_at = current_ms
+        else:
+            current_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+            pos = max(0, int(self.positionMs))
+            updated_at = self.updatedAt
         return {
             "trackUri": self.trackUri,
             "title": self.title,
             "artist": self.artist,
             "albumArtUrl": self.albumArtUrl,
             "durationMs": self.durationMs,
-            "positionMs": self.positionMs,
+            "positionMs": pos,
             "isPlaying": self.isPlaying,
             "volumePercent": self.volumePercent,
             "skipVotes": list(self.skipVotes),
-            "updatedAt": self.updatedAt,
+            "updatedAt": updated_at,
+            "serverTimeMs": current_ms,
         }
 
     @classmethod
@@ -841,13 +865,15 @@ class RoomState:
     def snapshot(self, member: Member | None = None) -> dict[str, Any]:
         host = self.current_host()
         locked = self.locked_item()
+        now_ms = int(time.time() * 1000)
         return {
+            "serverTimeMs": now_ms,
             "roomName": self.roomName,
             "roomCode": self.roomCode,
             "hostMemberId": host.memberId if host else None,
             "activeDeviceId": self.activeDeviceId,
             "activeDeviceName": self.activeDeviceName,
-            "nowPlaying": self.nowPlaying.to_dict(),
+            "nowPlaying": self.nowPlaying.to_dict(now_ms=now_ms),
             "lyrics": self.lyrics.to_dict(),
             "permissions": self.permissions.to_dict(),
             "members": {mid: m.to_dict() for mid, m in self.members.items() if not m.isBanned},

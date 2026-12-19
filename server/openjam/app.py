@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import Any, Literal
 
@@ -388,6 +389,22 @@ def create_app(
     async def get_snapshot(member: Member = Depends(_extract_member)) -> dict[str, Any]:
         _enforce(member, "queue:read")
         return room_state.snapshot(member)
+
+    @app.get("/api/sync")
+    async def get_sync(
+        refresh: bool = Query(default=False),
+        member: Member = Depends(_extract_member),
+    ) -> dict[str, Any]:
+        _enforce(member, "queue:read")
+        if refresh and spotify_svc.player is not None:
+            # Non-blocking so RTT measurement stays fast and symmetric; any updated
+            # Spotify Connect position broadcasts via WS/SSE and feeds the next sync call.
+            spotify_svc.request_http_refresh(min_gap_sec=1.5)
+        now_ms = int(time.time() * 1000)
+        return {
+            "serverTimeMs": now_ms,
+            "nowPlaying": room_state.nowPlaying.to_dict(now_ms=now_ms),
+        }
 
     @app.get("/api/lyrics")
     async def get_lyrics(member: Member = Depends(_extract_member)) -> dict[str, Any]:
@@ -820,8 +837,9 @@ def create_app(
             room_state.nowPlaying.skipVotes.clear()
             if spotify_svc.player is not None:
                 await spotify_svc.playback_action("next")
-        room_state.nowPlaying.touch()
-        await broadcaster.broadcast("now_playing", room_state.nowPlaying.to_dict())
+        now_ms = int(time.time() * 1000)
+        room_state.nowPlaying.advance_to(now_ms)
+        await broadcaster.broadcast("now_playing", room_state.nowPlaying.to_dict(now_ms=now_ms))
         return {"skipped": should_skip, "votes": votes, "required": required}
 
     @app.post("/api/playback/{action}")
@@ -848,18 +866,22 @@ def create_app(
                     detail="Spotify Connect rejected that playback command",
                 ) from exc
         else:
+            room_state.nowPlaying.advance_to()
             if action == "play":
                 room_state.nowPlaying.isPlaying = True
             elif action == "pause":
                 room_state.nowPlaying.isPlaying = False
             elif action == "seek" and value is not None:
                 room_state.nowPlaying.positionMs = max(0, int(value))
+                room_state.nowPlaying.updatedAt = int(time.time() * 1000)
             elif action == "volume" and value is not None:
                 room_state.nowPlaying.volumePercent = max(0, min(100, int(value)))
 
-        room_state.nowPlaying.touch()
-        await broadcaster.broadcast("now_playing", room_state.nowPlaying.to_dict())
-        return {"ok": True, "nowPlaying": room_state.nowPlaying.to_dict()}
+        now_ms = int(time.time() * 1000)
+        room_state.nowPlaying.advance_to(now_ms)
+        payload = room_state.nowPlaying.to_dict(now_ms=now_ms)
+        await broadcaster.broadcast("now_playing", payload)
+        return {"ok": True, "serverTimeMs": now_ms, "nowPlaying": payload}
 
     @app.get("/api/devices")
     async def get_devices(member: Member = Depends(_extract_member)) -> dict[str, Any]:

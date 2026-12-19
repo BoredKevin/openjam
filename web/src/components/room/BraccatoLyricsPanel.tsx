@@ -191,7 +191,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
     const np = nowPlayingRef.current;
     let posMs = np.positionMs;
     if (np.isPlaying && np.durationMs > 0) {
-      const anchorMs = np.receivedAt ?? np.updatedAt;
+      const anchorMs = np.syncedAtLocalMs ?? np.updatedAt;
       const elapsed = Math.max(0, Date.now() - anchorMs);
       posMs = Math.min(np.durationMs, np.positionMs + elapsed);
     }
@@ -311,7 +311,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
     nowPlaying.positionMs,
     nowPlaying.durationMs,
     nowPlaying.updatedAt,
-    nowPlaying.receivedAt,
+    nowPlaying.syncedAtLocalMs,
     offsetMs,
   ]);
 

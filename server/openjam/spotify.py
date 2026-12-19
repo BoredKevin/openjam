@@ -25,6 +25,10 @@ JIT_DISPATCH_WINDOW_MS = 15_000
 STALE_LOCK_RECOVERY_SEC = 45.0
 FALLBACK_REFRESH_INTERVAL_SEC = 30.0
 MAX_REFRESH_BACKOFF_SEC = 120.0
+DRIFT_BROADCAST_THRESHOLD_MS = 350
+MIN_HTTP_REFRESH_GAP_SEC = 0.5
+POST_ACTION_RESYNC_DELAYS_SEC = (0.7, 2.2)
+TRACK_CHANGE_RESYNC_DELAYS_SEC = (1.0, 2.8)
 
 
 def _extract_attr(obj: Any, *keys: str, default: Any = None) -> Any:
@@ -193,6 +197,11 @@ class SpotifyService:
         self._state_lock = asyncio.Lock()
         self._last_pstate_ref: Any = None
         self._last_pstate_sampled_ms: int = 0
+        self._resync_task: asyncio.Task[None] | None = None
+        self._force_http_refresh: bool = False
+        self._last_refresh_at: float = 0.0
+        self._refresh_backoff: float = FALLBACK_REFRESH_INTERVAL_SEC
+        self._rate_limited_until: float = 0.0
 
     async def connect(self, *, interactive: bool = True) -> bool:
         """Authenticate with SpotAPI and start the Connect player + polling loop."""
@@ -295,6 +304,12 @@ class SpotifyService:
         return True
 
     async def close(self) -> None:
+        if self._resync_task is not None:
+            self._resync_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._resync_task
+            self._resync_task = None
+
         if self._poll_task is not None:
             self._poll_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -562,6 +577,44 @@ class SpotifyService:
     def request_refresh(self) -> None:
         self._refresh_event.set()
 
+    def request_http_refresh(self, *, min_gap_sec: float = MIN_HTTP_REFRESH_GAP_SEC) -> bool:
+        """Request a non-blocking HTTP player.refresh() if not rate-limited or throttled."""
+        if self.player is None:
+            return False
+        now_mono = time.monotonic()
+        if now_mono < self._rate_limited_until:
+            return False
+        if (now_mono - self._last_refresh_at) < min_gap_sec:
+            return False
+        self._force_http_refresh = True
+        self._refresh_event.set()
+        return True
+
+    def schedule_post_action_resync(
+        self,
+        delays: tuple[float, ...] = POST_ACTION_RESYNC_DELAYS_SEC,
+    ) -> None:
+        """Schedule staged HTTP refreshes after playback transitions so true speaker position settles."""
+        if self.player is None or not delays:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._resync_task is not None and not self._resync_task.done():
+            self._resync_task.cancel()
+
+        async def _runner() -> None:
+            prev_delay = 0.0
+            for target_delay in delays:
+                sleep_sec = max(0.0, target_delay - prev_delay)
+                prev_delay = target_delay
+                if sleep_sec > 0:
+                    await asyncio.sleep(sleep_sec)
+                self.request_http_refresh(min_gap_sec=MIN_HTTP_REFRESH_GAP_SEC)
+
+        self._resync_task = loop.create_task(_runner())
+
     async def _on_player_state_update(self, _previous: Any, _state: Any) -> None:
         self.request_refresh()
 
@@ -570,18 +623,30 @@ class SpotifyService:
             raise RuntimeError("Spotify Connect player is not connected")
         if action == "play":
             await self.player.resume()
+            self.state.nowPlaying.advance_to()
+            self.state.nowPlaying.isPlaying = True
+            self.schedule_post_action_resync()
         elif action == "pause":
             await self.player.pause()
+            self.state.nowPlaying.advance_to()
+            self.state.nowPlaying.isPlaying = False
+            self.schedule_post_action_resync((0.7,))
         elif action == "next":
             # Ensure OpenJam's next track is dispatched JIT before skipping.
             await self.maybe_dispatch_next(force=True)
             await self.player.next()
+            self.schedule_post_action_resync((0.6, 1.8, 3.5))
         elif action == "prev":
             await self.player.previous()
+            self.schedule_post_action_resync((0.6, 1.8, 3.5))
         elif action == "seek":
             if value is None:
                 raise ValueError("positionMs is required for seek")
-            await self.player.seek(int(value))
+            target_ms = max(0, int(value))
+            await self.player.seek(target_ms)
+            self.state.nowPlaying.positionMs = target_ms
+            self.state.nowPlaying.updatedAt = int(time.time() * 1000)
+            self.schedule_post_action_resync()
         elif action == "volume":
             if value is None:
                 raise ValueError("volumePercent is required for volume")
@@ -595,8 +660,8 @@ class SpotifyService:
                         "Active speaker does not support remote volume control"
                     ) from exc
                 raise
+            self.state.nowPlaying.advance_to()
             self.state.nowPlaying.volumePercent = clamped
-            self.state.nowPlaying.touch()
         else:
             raise ValueError(f"Unsupported playback action: {action}")
 
@@ -696,7 +761,7 @@ class SpotifyService:
                 or np.albumArtUrl != image_url
                 or np.isPlaying != is_playing
                 or np.durationMs != duration_ms
-                or abs(expected_pos - position_ms) >= 2000
+                or abs(expected_pos - position_ms) >= DRIFT_BROADCAST_THRESHOLD_MS
             )
 
             queue_changed = False
@@ -772,39 +837,49 @@ class SpotifyService:
                     }
                 )
 
+            if track_changed and is_playing and now_ms is None:
+                self.schedule_post_action_resync(TRACK_CHANGE_RESYNC_DELAYS_SEC)
+
             if changed and self.on_now_playing_change is not None:
-                await self.on_now_playing_change(np.to_dict())
+                await self.on_now_playing_change(np.to_dict(now_ms=current_ms))
 
     async def _state_loop(self) -> None:
         """Process dealer-pushed state immediately and run low-frequency fallback refresh + 2s JIT ticks."""
-        last_refresh_at = 0.0
-        refresh_backoff = FALLBACK_REFRESH_INTERVAL_SEC
-
         while True:
             woken_by_event = self._refresh_event.is_set()
             self._refresh_event.clear()
+            forced_refresh = self._force_http_refresh
+            self._force_http_refresh = False
             if self.player is not None:
                 pstate = getattr(self.player, "state", None)
                 now_mono = time.monotonic()
+                can_forced = (
+                    forced_refresh
+                    and now_mono >= self._rate_limited_until
+                    and (now_mono - self._last_refresh_at) >= MIN_HTTP_REFRESH_GAP_SEC
+                )
                 needs_http_refresh = (
                     pstate is None
-                    or (not woken_by_event and (now_mono - last_refresh_at) >= refresh_backoff)
+                    or can_forced
+                    or (not woken_by_event and (now_mono - self._last_refresh_at) >= self._refresh_backoff)
                 )
                 if needs_http_refresh:
-                    last_refresh_at = now_mono
+                    self._last_refresh_at = now_mono
                     try:
                         refreshed = await self.player.refresh()
                         if refreshed is not None:
                             pstate = refreshed
-                        refresh_backoff = FALLBACK_REFRESH_INTERVAL_SEC
+                        self._refresh_backoff = FALLBACK_REFRESH_INTERVAL_SEC
+                        self._rate_limited_until = 0.0
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
                         if "429" in str(exc):
-                            refresh_backoff = min(MAX_REFRESH_BACKOFF_SEC, refresh_backoff * 2)
+                            self._refresh_backoff = min(MAX_REFRESH_BACKOFF_SEC, self._refresh_backoff * 2)
+                            self._rate_limited_until = now_mono + self._refresh_backoff
                             logger.debug(
                                 "Spotify Connect refresh rate-limited (429); backing off %.0fs and using dealer state",
-                                refresh_backoff,
+                                self._refresh_backoff,
                             )
                         else:
                             logger.warning(

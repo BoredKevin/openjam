@@ -89,7 +89,14 @@ export interface NowPlaying {
   volumePercent: number;
   skipVotes: string[];
   updatedAt: number;
-  receivedAt?: number;
+  serverTimeMs?: number;
+  /** Client-local Date.now() timestamp corresponding to positionMs, calibrated via RTT clock sync. */
+  syncedAtLocalMs?: number;
+}
+
+export interface SyncResponse {
+  serverTimeMs: number;
+  nowPlaying: NowPlaying;
 }
 
 export interface Device {
@@ -132,6 +139,7 @@ export interface LyricsState {
 }
 
 export interface RoomSnapshot {
+  serverTimeMs?: number;
   roomName: string;
   roomCode: string | null;
   hostMemberId?: string | null;

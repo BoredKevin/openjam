@@ -237,7 +237,7 @@ export const NowPlayingHero = memo(function NowPlayingHero({
         positionMs={nowPlaying.positionMs}
         durationMs={nowPlaying.durationMs}
         isPlaying={nowPlaying.isPlaying}
-        updatedAt={nowPlaying.receivedAt ?? nowPlaying.updatedAt}
+        updatedAt={nowPlaying.syncedAtLocalMs ?? nowPlaying.updatedAt}
         disabled={!isPrivileged || !hasTrack}
         onSeek={(targetMs) => void onPlaybackAction("seek", { positionMs: targetMs })}
       />
