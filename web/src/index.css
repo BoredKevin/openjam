@@ -32,18 +32,27 @@
   background: rgba(255, 255, 255, 0.28);
 }
 
-/* Custom translucent range slider */
+/* Custom translucent range slider with active fill driven by --progress */
 input[type="range"].glass-slider {
   -webkit-appearance: none;
   appearance: none;
   background: transparent;
   cursor: pointer;
+  height: 20px;
 }
+
 input[type="range"].glass-slider::-webkit-slider-runnable-track {
   height: 5px;
   border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.18);
+  background: linear-gradient(
+    to right,
+    rgba(255, 255, 255, 0.92) 0%,
+    rgba(255, 255, 255, 0.92) var(--progress, 0%),
+    rgba(255, 255, 255, 0.18) var(--progress, 0%),
+    rgba(255, 255, 255, 0.18) 100%
+  );
 }
+
 input[type="range"].glass-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
@@ -55,6 +64,45 @@ input[type="range"].glass-slider::-webkit-slider-thumb {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
   transition: transform 0.15s ease;
 }
+
 input[type="range"].glass-slider:hover::-webkit-slider-thumb {
   transform: scale(1.15);
+}
+
+input[type="range"].glass-slider:disabled::-webkit-slider-thumb {
+  opacity: 0;
+  transform: none;
+}
+
+input[type="range"].glass-slider::-moz-range-track {
+  height: 5px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.18);
+}
+
+input[type="range"].glass-slider::-moz-range-progress {
+  height: 5px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.92);
+}
+
+input[type="range"].glass-slider::-moz-range-thumb {
+  border: none;
+  height: 14px;
+  width: 14px;
+  border-radius: 9999px;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  transition: transform 0.15s ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

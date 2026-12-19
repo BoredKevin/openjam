@@ -13,11 +13,11 @@ export function GlassCard({
 }: GlassCardProps) {
   const styles = {
     panel:
-      "bg-white/[0.08] backdrop-blur-2xl backdrop-saturate-150 border border-white/[0.16] shadow-glass",
+      "bg-white/[0.08] backdrop-blur-xl backdrop-saturate-150 border border-white/[0.16] shadow-glass",
     subtle:
-      "bg-white/[0.05] backdrop-blur-xl backdrop-saturate-150 border border-white/[0.11] shadow-glass-sm",
+      "bg-white/[0.05] backdrop-blur-lg backdrop-saturate-125 border border-white/[0.11] shadow-glass-sm",
     elevated:
-      "bg-neutral-900/75 backdrop-blur-3xl backdrop-saturate-150 border border-white/[0.18] shadow-glass",
+      "bg-neutral-900/85 backdrop-blur-xl backdrop-saturate-150 border border-white/[0.18] shadow-glass",
   }[variant];
 
   return (
@@ -43,7 +43,7 @@ export function GlassButton({
     primary:
       "bg-white text-neutral-950 hover:bg-white/90 active:scale-[0.98] font-semibold shadow-glass-sm",
     glass:
-      "bg-white/[0.11] hover:bg-white/[0.18] active:scale-[0.98] text-white border border-white/[0.16] backdrop-blur-xl",
+      "bg-white/[0.11] hover:bg-white/[0.18] active:scale-[0.98] text-white border border-white/[0.16]",
     ghost:
       "bg-transparent hover:bg-white/[0.09] active:scale-[0.98] text-white/80 hover:text-white",
     danger:
@@ -58,7 +58,7 @@ export function GlassButton({
 
   return (
     <button
-      className={`inline-flex items-center justify-center gap-2 transition-all duration-150 disabled:opacity-45 disabled:pointer-events-none ${variantStyles} ${sizeStyles} ${className}`}
+      className={`inline-flex items-center justify-center gap-2 transition-colors transition-transform duration-150 disabled:opacity-45 disabled:pointer-events-none ${variantStyles} ${sizeStyles} ${className}`}
       {...rest}
     >
       {children}
