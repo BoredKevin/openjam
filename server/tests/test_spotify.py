@@ -149,3 +149,43 @@ async def test_jit_feeder_preserves_authoritative_queue_and_dispatches_near_end(
     await svc._process_player_state(pstate_next, now_ms=282_000)
     assert [i.id for i in state.queue] == [q2.id]
     assert q2.status == "queued"
+
+
+@pytest.mark.asyncio
+async def test_jit_idle_prefers_play_and_recovers_stale_lock() -> None:
+    state = RoomState(room_name="Idle Room")
+    svc = SpotifyService(state)
+    svc.client = MagicMock()
+    svc.player = MagicMock()
+    svc.player.devices = []
+    svc.player.play = AsyncMock()
+    svc.player.add_to_queue = AsyncMock()
+
+    guest, _ = state.join_guest("Alice")
+    q1 = state.add_to_queue(
+        guest,
+        track_uri="spotify:track:idle1",
+        title="Idle Song",
+        artist="Artist",
+        album_art_url="",
+        duration_ms=180_000,
+        is_explicit=False,
+    )
+
+    locked = await svc.maybe_dispatch_next(force=False, now_ms=10_000)
+    assert locked is not None
+    assert locked.status == "locked"
+    svc.player.play.assert_awaited_once_with("spotify:track:idle1")
+    svc.player.add_to_queue.assert_not_awaited()
+
+    # If Spotify never picked up the locked track after >45s, it unlocks back to queued.
+    pstate_other = SimpleNamespace(
+        track=SimpleNamespace(uri="spotify:track:other", name="Other", artist="X", image_url=""),
+        duration_ms=200_000,
+        position_ms=30_000,
+        is_playing=True,
+        next_tracks=(),
+    )
+    await svc._process_player_state(pstate_other, now_ms=70_000)
+    assert q1.status == "queued"
+    assert q1.dispatchedAt is None

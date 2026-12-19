@@ -499,6 +499,32 @@ class RoomState:
         self._bump_queue_revision()
         return item
 
+    def unlock_stale_locked_item(
+        self,
+        *,
+        now: float | None = None,
+        max_age_sec: float = 45.0,
+        active_track_uri: str | None = None,
+        upcoming_uris: set[str] | None = None,
+    ) -> QueueItem | None:
+        """Recover a locked item if it was never picked up by Spotify within max_age_sec."""
+        locked = self.locked_item()
+        if locked is None or locked.dispatchedAt is None:
+            return None
+        current = time.time() if now is None else now
+        if (current - locked.dispatchedAt) < max_age_sec:
+            return None
+        if active_track_uri and locked.trackUri == active_track_uri:
+            return None
+        if upcoming_uris and locked.trackUri in upcoming_uris:
+            return None
+        locked.status = "queued"
+        locked.dispatchedAt = None
+        locked.connectUid = None
+        self._normalize_queue_order()
+        self._bump_queue_revision()
+        return locked
+
     def remove_queue_item(self, item_id: str) -> QueueItem | None:
         for idx, item in enumerate(self.queue):
             if item.id == item_id:

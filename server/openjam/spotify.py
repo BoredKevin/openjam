@@ -22,6 +22,7 @@ logger = logging.getLogger("openjam.spotify")
 MAX_AUTOPLAY_PREVIEW_ITEMS = 10
 MAX_TRACK_META_CACHE = 500
 JIT_DISPATCH_WINDOW_MS = 15_000
+STALE_LOCK_RECOVERY_SEC = 45.0
 
 
 def _extract_attr(obj: Any, *keys: str, default: Any = None) -> Any:
@@ -498,13 +499,25 @@ class SpotifyService:
         if not force and not self._should_dispatch_jit(now_ms=now_ms):
             return None
 
+        is_idle = not self.state.nowPlaying.trackUri
+        played_directly = False
         try:
-            await self.player.add_to_queue(candidate.trackUri)
+            if is_idle:
+                play_fn = getattr(self.player, "play", None)
+                if callable(play_fn):
+                    try:
+                        await play_fn(candidate.trackUri)
+                        played_directly = True
+                    except Exception as play_exc:
+                        logger.debug("Direct play on idle failed (%s); falling back to add_to_queue", play_exc)
+            if not played_directly:
+                await self.player.add_to_queue(candidate.trackUri)
         except Exception as exc:
             logger.warning("JIT dispatch failed for %s: %s", candidate.trackUri, exc, exc_info=logger.isEnabledFor(logging.DEBUG))
             return None
 
-        locked = self.state.mark_item_locked(candidate.id)
+        dispatched_at = (now_ms / 1000.0) if now_ms is not None else None
+        locked = self.state.mark_item_locked(candidate.id, now=dispatched_at)
         if locked is not None and self.on_queue_change is not None:
             await self.on_queue_change()
         return locked
@@ -572,50 +585,52 @@ class SpotifyService:
 
     async def _process_player_state(self, pstate: Any, *, now_ms: int | None = None) -> None:
         """Compare polled player state against expected interpolated state and run JIT feeder."""
+        track = getattr(pstate, "track", None)
+        raw_uri = getattr(track, "uri", None) if track else None
+        track_uri = str(raw_uri) if raw_uri else None
+        title = (getattr(track, "name", None) or "") if track else None
+        artist = (getattr(track, "artist", None) or "") if track else None
+        image_url = _normalize_image_url(getattr(track, "image_url", None)) if track else None
+        duration_ms = int(
+            getattr(pstate, "duration_ms", 0)
+            or (getattr(track, "duration_ms", 0) if track else 0)
+            or 0
+        )
+        raw_pos = getattr(pstate, "position_ms", None)
+        if raw_pos is None:
+            raw_pos = getattr(pstate, "position", 0)
+        position_ms = int(raw_pos or 0)
+        is_playing = bool(getattr(pstate, "is_playing", False))
+
+        has_next_tracks = hasattr(pstate, "next_tracks")
+        visible_next: list[Any] = []
+        if has_next_tracks:
+            raw_next = getattr(pstate, "next_tracks", None) or ()
+            playable_next = [t for t in raw_next if _is_playable_uri(getattr(t, "uri", None))]
+            visible_next = playable_next[:MAX_AUTOPLAY_PREVIEW_ITEMS]
+
+        uris_to_resolve: list[str] = []
+        if track_uri and (not title or not artist or not image_url or not duration_ms):
+            uris_to_resolve.append(track_uri)
+        for item in visible_next:
+            item_uri = str(getattr(item, "uri", "") or "")
+            if not item_uri:
+                continue
+            if (
+                not getattr(item, "name", "")
+                or not getattr(item, "artist", "")
+                or not getattr(item, "image_url", None)
+                or not getattr(item, "duration_ms", 0)
+            ):
+                uris_to_resolve.append(item_uri)
+
+        # Resolve slow Catalogue metadata outside _state_lock so polling never stalls state updates.
+        meta_cache = await self._resolve_track_metadata(
+            uris_to_resolve,
+            active_track_uri=track_uri,
+        )
+
         async with self._state_lock:
-            track = getattr(pstate, "track", None)
-            raw_uri = getattr(track, "uri", None) if track else None
-            track_uri = str(raw_uri) if raw_uri else None
-            title = (getattr(track, "name", None) or "") if track else None
-            artist = (getattr(track, "artist", None) or "") if track else None
-            image_url = _normalize_image_url(getattr(track, "image_url", None)) if track else None
-            duration_ms = int(
-                getattr(pstate, "duration_ms", 0)
-                or (getattr(track, "duration_ms", 0) if track else 0)
-                or 0
-            )
-            raw_pos = getattr(pstate, "position_ms", None)
-            if raw_pos is None:
-                raw_pos = getattr(pstate, "position", 0)
-            position_ms = int(raw_pos or 0)
-            is_playing = bool(getattr(pstate, "is_playing", False))
-
-            has_next_tracks = hasattr(pstate, "next_tracks")
-            visible_next: list[Any] = []
-            if has_next_tracks:
-                raw_next = getattr(pstate, "next_tracks", None) or ()
-                playable_next = [t for t in raw_next if _is_playable_uri(getattr(t, "uri", None))]
-                visible_next = playable_next[:MAX_AUTOPLAY_PREVIEW_ITEMS]
-
-            uris_to_resolve: list[str] = []
-            if track_uri and (not title or not artist or not image_url or not duration_ms):
-                uris_to_resolve.append(track_uri)
-            for item in visible_next:
-                item_uri = str(getattr(item, "uri", "") or "")
-                if not item_uri:
-                    continue
-                if (
-                    not getattr(item, "name", "")
-                    or not getattr(item, "artist", "")
-                    or not getattr(item, "image_url", None)
-                    or not getattr(item, "duration_ms", 0)
-                ):
-                    uris_to_resolve.append(item_uri)
-
-            meta_cache = await self._resolve_track_metadata(
-                uris_to_resolve,
-                active_track_uri=track_uri,
-            )
 
             if track_uri:
                 cached_np = meta_cache.get(track_uri)
@@ -686,6 +701,18 @@ class SpotifyService:
                         }
                     )
                 if self.state.sync_autoplay_preview(preview_entries):
+                    queue_changed = True
+
+            # Recover any stale locked item that never appeared in Spotify's queue or playback.
+            if has_next_tracks:
+                upcoming_uris = {str(getattr(i, "uri", "") or "") for i in visible_next}
+                recovered = self.state.unlock_stale_locked_item(
+                    now=current_ms / 1000.0,
+                    max_age_sec=STALE_LOCK_RECOVERY_SEC,
+                    active_track_uri=track_uri,
+                    upcoming_uris=upcoming_uris,
+                )
+                if recovered is not None:
                     queue_changed = True
 
             # JIT feeder: dispatch the single next OpenJam track when approaching end of current track.

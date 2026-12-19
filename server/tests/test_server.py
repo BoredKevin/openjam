@@ -150,6 +150,7 @@ def test_full_queue_crud_revision_conflict_and_authz() -> None:
     # UPDATE (Play Next): host promotes t2 to front
     pn = client.patch(f"/api/queue/{t2['id']}", json={"action": "play_next"}, headers=host_h)
     assert pn.status_code == 200
+    assert [i["id"] for i in pn.json()["queue"]["items"]] == [t2["id"], t3["id"], t1["id"]]
     assert [i.id for i in state.queue] == [t2["id"], t3["id"], t1["id"]]
 
     # DELETE: guest cannot delete another guest's track, CAN delete own track

@@ -534,13 +534,16 @@ def create_app(
         )
 
         # Only dispatch immediately if Spotify is connected AND we are idle or in the JIT window.
+        dispatched = None
         if item.status == "queued" and spotify_svc.player is not None:
-            await spotify_svc.maybe_dispatch_next(force=False)
+            dispatched = await spotify_svc.maybe_dispatch_next(force=False)
 
-        await _broadcast_queue()
+        if dispatched is None:
+            await _broadcast_queue()
         return {
             "item": item.to_dict(),
             "revision": room_state.queueRevision,
+            "queue": room_state.queue_payload(member),
         }
 
     @app.patch("/api/queue/reorder")
@@ -589,16 +592,26 @@ def create_app(
         if body.action == "approve":
             _enforce(member, "queue:approve", item=item)
             room_state.approve_queue_item(item_id, member.memberId)
+            dispatched = None
             if spotify_svc.player is not None:
-                await spotify_svc.maybe_dispatch_next(force=False)
-            await _broadcast_queue()
-            return {"item": item.to_dict(), "revision": room_state.queueRevision}
+                dispatched = await spotify_svc.maybe_dispatch_next(force=False)
+            if dispatched is None:
+                await _broadcast_queue()
+            return {
+                "item": item.to_dict(),
+                "revision": room_state.queueRevision,
+                "queue": room_state.queue_payload(member),
+            }
 
         if body.action == "reject":
             _enforce(member, "queue:reject", item=item)
             room_state.remove_queue_item(item_id)
             await _broadcast_queue()
-            return {"ok": True, "revision": room_state.queueRevision}
+            return {
+                "ok": True,
+                "revision": room_state.queueRevision,
+                "queue": room_state.queue_payload(member),
+            }
 
         if body.action == "play_next":
             _enforce(member, "queue:play_next", item=item)
@@ -609,7 +622,11 @@ def create_app(
                     detail="Track cannot be moved to Play Next",
                 )
             await _broadcast_queue()
-            return {"item": moved.to_dict(), "revision": room_state.queueRevision}
+            return {
+                "item": moved.to_dict(),
+                "revision": room_state.queueRevision,
+                "queue": room_state.queue_payload(member),
+            }
 
         if body.action == "move":
             if body.targetIndex is None:
@@ -627,7 +644,11 @@ def create_app(
                     detail="Track cannot be moved",
                 )
             await _broadcast_queue()
-            return {"item": moved.to_dict(), "revision": room_state.queueRevision}
+            return {
+                "item": moved.to_dict(),
+                "revision": room_state.queueRevision,
+                "queue": room_state.queue_payload(member),
+            }
 
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported action")
 
@@ -641,10 +662,16 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Queue item not found")
         _enforce(member, "queue:approve", item=item)
         room_state.approve_queue_item(item_id, member.memberId)
+        dispatched = None
         if spotify_svc.player is not None:
-            await spotify_svc.maybe_dispatch_next(force=False)
-        await _broadcast_queue()
-        return {"item": item.to_dict(), "revision": room_state.queueRevision}
+            dispatched = await spotify_svc.maybe_dispatch_next(force=False)
+        if dispatched is None:
+            await _broadcast_queue()
+        return {
+            "item": item.to_dict(),
+            "revision": room_state.queueRevision,
+            "queue": room_state.queue_payload(member),
+        }
 
     @app.delete("/api/queue/{item_id}")
     async def delete_queue_item(
@@ -656,6 +683,7 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Queue item not found")
         _enforce(member, "queue:delete", item=item)
         removed = room_state.remove_queue_item(item_id)
+        dispatched = None
         if removed is not None and removed.status == "locked" and spotify_svc.player is not None:
             try:
                 await spotify_svc.remove_from_queue(removed.trackUri, uid=removed.connectUid)
@@ -665,8 +693,14 @@ def create_app(
                     removed.trackUri,
                     exc,
                 )
-        await _broadcast_queue()
-        return {"ok": True, "revision": room_state.queueRevision}
+            dispatched = await spotify_svc.maybe_dispatch_next(force=False)
+        if dispatched is None:
+            await _broadcast_queue()
+        return {
+            "ok": True,
+            "revision": room_state.queueRevision,
+            "queue": room_state.queue_payload(member),
+        }
 
     @app.delete("/api/queue")
     async def clear_queue(
@@ -676,7 +710,12 @@ def create_app(
         _enforce(member, "queue:clear")
         removed = room_state.clear_queue(include_pending=includePending)
         await _broadcast_queue()
-        return {"ok": True, "removed": removed, "revision": room_state.queueRevision}
+        return {
+            "ok": True,
+            "removed": removed,
+            "revision": room_state.queueRevision,
+            "queue": room_state.queue_payload(member),
+        }
 
     @app.post("/api/playback/vote-skip")
     async def vote_skip(member: Member = Depends(_extract_member)) -> dict[str, Any]:
