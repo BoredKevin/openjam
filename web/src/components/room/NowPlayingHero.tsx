@@ -193,8 +193,8 @@ export const NowPlayingHero = memo(function NowPlayingHero({
 
   return (
     <GlassCard className="flex flex-col items-center p-6 sm:p-8">
-      <div className="mb-5 flex w-full items-center justify-between text-xs text-white/60">
-        <span className="font-medium uppercase tracking-wider">{t("nowPlaying")}</span>
+      <div className="mb-5 flex w-full items-center justify-center text-xs text-white/60 lg:justify-between">
+        <span className="hidden font-medium uppercase tracking-wider lg:inline">{t("nowPlaying")}</span>
         <span className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.07] px-3 py-1 text-white/85">
           <Speaker className="h-3.5 w-3.5 text-emerald-300" />
           <span className="max-w-[160px] truncate">

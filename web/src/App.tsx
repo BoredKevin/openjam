@@ -786,56 +786,65 @@ export function App() {
         <div className="mx-auto flex min-h-dvh max-w-6xl flex-col px-4 pb-28 pt-4 sm:px-6 lg:pb-12">
           {/* Top Glass Header */}
           <header className="mb-4 flex items-center justify-between gap-3">
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
-                <h1 className="truncate text-lg font-bold tracking-tight text-white">
+                <h1 className="truncate text-base font-bold tracking-tight text-white sm:text-lg">
                   {snapshot?.roomName || t("appName")}
                 </h1>
                 <span
                   title={connStatus === "connected" ? t("connected") : t("connecting")}
                   className={`inline-flex h-2 w-2 shrink-0 rounded-full ${
                     connStatus === "connected"
-                      ? "bg-emerald-400"
+                      ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.65)]"
                       : connStatus === "offline"
                         ? "bg-red-400"
                         : "animate-pulse bg-amber-400"
                   }`}
                 />
               </div>
-              <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs font-medium text-white/55">
+              <div className="mt-1 flex items-center gap-2 whitespace-nowrap text-xs font-medium text-white/55">
                 {displayRoomCode && (
-                  <span className="tabular-nums">
-                    {t("roomCodeLabel")} · {formatRoomCode(displayRoomCode)}
-                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setQrOpen(true)}
+                    className="tabular-nums inline-flex items-center gap-1 rounded-full bg-white/[0.07] px-2 py-0.5 text-white/80 transition hover:bg-white/[0.14] hover:text-white"
+                    title={t("shareRoom")}
+                  >
+                    <span className="hidden sm:inline text-white/55">{t("roomCodeLabel")} ·</span>
+                    <span>{formatRoomCode(displayRoomCode)}</span>
+                  </button>
                 )}
                 {snapshot && (
-                  <span className="inline-flex items-center gap-1 text-white/45">
-                    <Users className="h-3 w-3" />
+                  <span className="inline-flex items-center gap-1 text-white/50">
+                    <Users className="h-3 w-3 shrink-0" />
                     <span className="tabular-nums">
-                      {activeMemberCount} {t("listeners")}
+                      {activeMemberCount}
+                      <span className="hidden sm:inline"> {t("listeners")}</span>
                     </span>
                   </span>
                 )}
               </div>
             </div>
 
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
               <GlassButton
                 size="sm"
                 variant="glass"
                 onClick={() => setLocale(locale === "en" ? "id" : "en")}
                 aria-label="Toggle language"
+                className="h-9 min-w-[2.25rem] px-2.5 sm:px-3"
               >
-                <Globe className="h-3.5 w-3.5" />
-                <span className="uppercase">{locale}</span>
+                <Globe className="hidden h-3.5 w-3.5 sm:inline" />
+                <span className="text-xs font-semibold uppercase tracking-wide">{locale}</span>
               </GlassButton>
               <GlassButton
                 size="sm"
                 variant="glass"
                 onClick={() => setQrOpen(true)}
                 aria-label={t("shareRoom")}
+                className="h-9 w-9 p-0 sm:w-auto sm:px-3.5"
               >
-                <QrCode className="h-3.5 w-3.5" />
+                <QrCode className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
                 <span className="hidden sm:inline">{t("shareRoom")}</span>
               </GlassButton>
               <GlassButton
@@ -843,21 +852,23 @@ export function App() {
                 variant={isPrivileged ? "primary" : "glass"}
                 onClick={() => setHostDrawerOpen(true)}
                 aria-label={t("hostControls")}
+                className="h-9 w-9 p-0 sm:w-auto sm:px-3.5"
               >
                 {isPrivileged ? (
-                  <Crown className="h-3.5 w-3.5" />
+                  <Crown className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
                 ) : (
-                  <Lock className="h-3.5 w-3.5" />
+                  <Lock className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
                 )}
                 <span className="hidden sm:inline">{t("hostControls")}</span>
               </GlassButton>
               <GlassButton
                 size="sm"
-                variant="ghost"
+                variant="glass"
                 onClick={handleLeave}
                 aria-label={t("leaveRoom")}
+                className="h-9 w-9 p-0 text-white/70 hover:border-red-400/30 hover:bg-red-500/15 hover:text-red-200"
               >
-                <LogOut className="h-3.5 w-3.5" />
+                <LogOut className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
               </GlassButton>
             </div>
           </header>
@@ -881,7 +892,7 @@ export function App() {
 
           {/* Mobile Segmented Switcher (< lg) */}
           {snapshot && (
-            <div className="mb-4 grid grid-cols-2 gap-1 rounded-full border border-white/15 bg-white/[0.06] p-1 text-xs lg:hidden">
+            <div className="mb-4 grid grid-cols-2 gap-1 rounded-full border border-white/15 bg-white/[0.07] p-1 text-xs backdrop-blur-md lg:hidden">
               <button
                 type="button"
                 onClick={() => setMobileView("player")}
