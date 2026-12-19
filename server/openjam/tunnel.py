@@ -62,25 +62,33 @@ class TunnelManager:
             stderr=asyncio.subprocess.PIPE,
         )
 
-        url_future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        url_future: asyncio.Future[str] = loop.create_future()
+        conn_future: asyncio.Future[bool] = loop.create_future()
 
-        async def _read_stream(stream: asyncio.StreamReader | None) -> None:
+        async def _read_stream(stream: asyncio.StreamReader | None, *, is_stderr: bool) -> None:
             if stream is None:
                 return
-            while True:
-                line = await stream.readline()
-                if not line:
-                    break
-                text = line.decode("utf-8", errors="replace").strip()
-                if text:
-                    logger.debug("[cloudflared] %s", text)
-                match = TRYCLOUDFLARE_URL_RE.search(text)
-                if match and not url_future.done():
-                    url_future.set_result(match.group(0))
+            try:
+                while True:
+                    line = await stream.readline()
+                    if not line:
+                        break
+                    text = line.decode("utf-8", errors="replace").strip()
+                    if text:
+                        logger.debug("[cloudflared] %s", text)
+                    match = TRYCLOUDFLARE_URL_RE.search(text)
+                    if match and not url_future.done():
+                        url_future.set_result(match.group(0))
+                    if "Registered tunnel connection" in text and not conn_future.done():
+                        conn_future.set_result(True)
+            finally:
+                if is_stderr and not conn_future.done():
+                    conn_future.set_result(False)
 
         self._drain_tasks = [
-            asyncio.create_task(_read_stream(self.process.stderr)),
-            asyncio.create_task(_read_stream(self.process.stdout)),
+            asyncio.create_task(_read_stream(self.process.stderr, is_stderr=True)),
+            asyncio.create_task(_read_stream(self.process.stdout, is_stderr=False)),
         ]
 
         try:
@@ -91,8 +99,19 @@ class TunnelManager:
                 f"Timed out after {timeout_sec:.0f}s waiting for cloudflared tunnel URL"
             ) from exc
 
-        logger.info("Tunnel URL acquired: %s (waiting for edge route)...", tunnel_url)
-        await self._wait_for_tunnel_ready(tunnel_url)
+        logger.info("Tunnel URL acquired: %s (waiting for edge connection)...", tunnel_url)
+        edge_connected = False
+        try:
+            edge_connected = await asyncio.wait_for(conn_future, timeout=min(10.0, timeout_sec))
+        except TimeoutError:
+            edge_connected = False
+
+        if edge_connected:
+            # Skip local DNS probing (Windows/ISP DNS often negatively caches new trycloudflare hosts);
+            # let Cloudflare's edge broker verify /api/health directly after a brief propagation settle.
+            await asyncio.sleep(1.0)
+        else:
+            await self._wait_for_tunnel_ready(tunnel_url, timeout_sec=6.0)
         return tunnel_url
 
     async def start(self, timeout_sec: float = 30.0) -> TunnelRegistration:
@@ -118,8 +137,8 @@ class TunnelManager:
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         return reg
 
-    async def _wait_for_tunnel_ready(self, tunnel_url: str, timeout_sec: float = 20.0) -> None:
-        """Wait until the trycloudflare.com edge route forwards /api/health to us."""
+    async def _wait_for_tunnel_ready(self, tunnel_url: str, timeout_sec: float = 6.0) -> None:
+        """Fallback probe when cloudflared did not emit a Registered tunnel connection line."""
         deadline = asyncio.get_running_loop().time() + timeout_sec
         health_url = f"{tunnel_url}/api/health"
         async with httpx.AsyncClient(timeout=2.5) as client:
@@ -130,24 +149,33 @@ class TunnelManager:
                         return
                 except Exception:
                     pass
-                await asyncio.sleep(0.5)
-        logger.warning("Tunnel %s did not respond to local health probe within %.0fs", tunnel_url, timeout_sec)
+                await asyncio.sleep(1.5)
+        logger.debug("Local health probe timed out after %.0fs; deferring verification to broker", timeout_sec)
 
     async def _register_with_broker(self, tunnel_url: str) -> TunnelRegistration:
         endpoint = f"{self.broker_url}/api/register"
         async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(endpoint, json={"tunnelUrl": tunnel_url})
-            if resp.status_code >= 400:
-                await self.stop(revoke=False)
-                raise RuntimeError(
-                    f"Broker registration failed ({resp.status_code}): {resp.text}"
-                )
-            data = resp.json()
-            return TunnelRegistration(
-                tunnel_url=tunnel_url,
-                code=str(data["code"]),
-                revoke_token=str(data["revokeToken"]),
-                expires_in_sec=int(data.get("expiresInSec", 7200)),
+            last_resp: httpx.Response | None = None
+            for attempt in range(4):
+                resp = await client.post(endpoint, json={"tunnelUrl": tunnel_url})
+                if resp.status_code < 400:
+                    data = resp.json()
+                    return TunnelRegistration(
+                        tunnel_url=tunnel_url,
+                        code=str(data["code"]),
+                        revoke_token=str(data["revokeToken"]),
+                        expires_in_sec=int(data.get("expiresInSec", 7200)),
+                    )
+                last_resp = resp
+                # Retry briefly if Cloudflare edge route is still propagating (502/503)
+                if resp.status_code in (502, 503) and attempt < 3:
+                    await asyncio.sleep(1.5)
+                    continue
+                break
+            await self.stop(revoke=False)
+            assert last_resp is not None
+            raise RuntimeError(
+                f"Broker registration failed ({last_resp.status_code}): {last_resp.text}"
             )
 
     async def _transfer_with_broker(
@@ -159,22 +187,30 @@ class TunnelManager:
         endpoint = f"{self.broker_url}/api/transfer/{code}"
         headers = {"Authorization": f"Bearer {old_revoke_token}"}
         async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(
-                endpoint,
-                headers=headers,
-                json={"tunnelUrl": tunnel_url},
-            )
-            if resp.status_code >= 400:
-                await self.stop(revoke=False)
-                raise RuntimeError(
-                    f"Broker room transfer failed ({resp.status_code}): {resp.text}"
+            last_resp: httpx.Response | None = None
+            for attempt in range(4):
+                resp = await client.post(
+                    endpoint,
+                    headers=headers,
+                    json={"tunnelUrl": tunnel_url},
                 )
-            data = resp.json()
-            return TunnelRegistration(
-                tunnel_url=tunnel_url,
-                code=str(data.get("code", code)),
-                revoke_token=str(data["revokeToken"]),
-                expires_in_sec=int(data.get("expiresInSec", 7200)),
+                if resp.status_code < 400:
+                    data = resp.json()
+                    return TunnelRegistration(
+                        tunnel_url=tunnel_url,
+                        code=str(data.get("code", code)),
+                        revoke_token=str(data["revokeToken"]),
+                        expires_in_sec=int(data.get("expiresInSec", 7200)),
+                    )
+                last_resp = resp
+                if resp.status_code in (502, 503) and attempt < 3:
+                    await asyncio.sleep(1.5)
+                    continue
+                break
+            await self.stop(revoke=False)
+            assert last_resp is not None
+            raise RuntimeError(
+                f"Broker room transfer failed ({last_resp.status_code}): {last_resp.text}"
             )
 
     async def _heartbeat_loop(self) -> None:

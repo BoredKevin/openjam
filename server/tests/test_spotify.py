@@ -63,6 +63,7 @@ async def test_connect_uses_saved_session_with_present_attribute() -> None:
         ok = await svc.connect(interactive=True)
 
     assert ok is True
+    fake_player.add_listener.assert_called_once_with(svc._on_player_state_update, "state_update")
     fake_saved.open.assert_awaited_once()
     mock_browser.assert_not_awaited()
     await svc.close()

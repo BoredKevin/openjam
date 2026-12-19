@@ -256,7 +256,7 @@ class SpotifyService:
         try:
             self.player = Player(self.client)
             logger.debug("SpotAPI Player instantiated: %r", self.player)
-            self.player.add_listener("state_update", self._on_player_state_update)
+            self.player.add_listener(self._on_player_state_update, "state_update")
             logger.debug("Registered state_update listener on SpotAPI Player")
             self._player_task = asyncio.create_task(self.player.start(reconnect=True))
             ready_task = asyncio.create_task(self.player.wait_until_ready())

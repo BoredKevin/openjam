@@ -332,6 +332,8 @@ def _configure_logging(debug: bool) -> None:
             force=True,
         )
         logging.getLogger().setLevel(logging.DEBUG)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
+        logging.getLogger("httpx").setLevel(logging.INFO)
         logger.debug("Debug mode enabled — verbose logging and tracebacks active.")
     else:
         logging.basicConfig(
