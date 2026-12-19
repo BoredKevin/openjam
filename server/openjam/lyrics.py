@@ -1,0 +1,824 @@
+"""Host-side lyrics resolution engine powered by LRC.red, Deezer ISRC bridge, and LRCLib.
+
+Runs exclusively on the OpenJam host machine so lyrics are fetched at most once
+per track, cached in a bounded LRU cache (including negative caching), and
+broadcast to all connected clients over WS/SSE.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Any, Literal
+from urllib.parse import urljoin, urlparse
+
+import httpx
+
+from . import __version__
+
+logger = logging.getLogger("openjam.lyrics")
+
+LyricsFormat = Literal["ttml", "lrc", "plain"]
+LyricsSyncType = Literal["word", "line", "none"]
+LyricsStatus = Literal["idle", "loading", "ready", "not_found", "error"]
+
+USER_AGENT = f"OpenJam/{__version__} (+https://github.com/BoredKevin/openjam)"
+LRC_RED_BASE = "https://lrc.red"
+LRC_RED_SEARCH_URL = "https://lrc.red/api/v1"
+DEEZER_SEARCH_URL = "https://api.deezer.com/search"
+LRCLIB_GET_URL = "https://lrclib.net/api/get"
+
+DEFAULT_CACHE_MAX_ENTRIES = 100
+DEFAULT_NOT_FOUND_TTL_SEC = 900.0  # 15 minutes
+DEFAULT_ERROR_TTL_SEC = 30.0  # 30 seconds
+DEFAULT_REQUEST_TIMEOUT_SEC = 4.0
+DURATION_TOLERANCE_SEC = 7.0
+
+# Parenthetical/bracketed featured artists: (feat. ...), [ft. ...], (with ...)
+_FEAT_WITH_RE = re.compile(
+    r"\s*[\(\[](?:feat\.?|ft\.?|featuring|with)\s+([^\)\]]+)[\)\]]",
+    re.IGNORECASE,
+)
+
+# Upload / platform noise tags in brackets or parentheses
+_NOISE_TAGS_RE = re.compile(
+    r"\s*[\(\[](?:(?:official\s+)?(?:music\s+video|lyric\s+video|video|audio|visualizer)"
+    r"|official|lyrics?|4k|hd|explicit|clean)[\)\]]",
+    re.IGNORECASE,
+)
+
+# Spotify hyphenated edition suffixes that hurt search accuracy (preserves Remix/Live/Acoustic/Demo!)
+_SPOTIFY_HYPHEN_EDITION_RE = re.compile(
+    r"\s+-\s+(?:"
+    r"(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?"
+    r"|radio\s+edit"
+    r"|single\s+version"
+    r"|album\s+version"
+    r"|original\s+(?:mix|version)"
+    r"|mono|stereo"
+    r"|bonus\s+track"
+    r"|deluxe(?:\s+edition)?"
+    r"|explicit|clean"
+    r"|from\s+[\"'].+[\"']"
+    r")$",
+    re.IGNORECASE,
+)
+
+# Parenthetical edition tags to strip for clean query/matching while keeping Remix/Live/Acoustic
+_PAREN_EDITION_RE = re.compile(
+    r"\s*[\(\[](?:"
+    r"(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?"
+    r"|radio\s+edit"
+    r"|single\s+version"
+    r"|album\s+version"
+    r"|bonus\s+track"
+    r"|deluxe(?:\s+edition)?"
+    r")[\)\]]",
+    re.IGNORECASE,
+)
+
+_ALL_PARENS_RE = re.compile(r"\s*[\(\[][^\)\]]+[\)\]]")
+_NON_ALNUM_RE = re.compile(r"[^\w\s]", re.UNICODE)
+_WHITESPACE_RE = re.compile(r"\s+")
+_ARTIST_SPLIT_RE = re.compile(
+    r"[,/&+]|\b(?:and|feat\.?|ft\.?|featuring|with|vs\.?)\b",
+    re.IGNORECASE,
+)
+_TRIBUTE_RE = re.compile(
+    r"\b(?:tribute|karaoke|cover|soundtrack|orchestral|in the style of)\b",
+    re.IGNORECASE,
+)
+_LRC_LINE_RE = re.compile(r"\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]")
+_LRC_WORD_RE = re.compile(r"<\d{1,2}:\d{2}(?:[.:]\d{1,3})?>")
+_TTML_SPAN_BEGIN_RE = re.compile(r"<span\b[^>]*\bbegin=", re.IGNORECASE)
+
+
+@dataclass
+class LyricsResult:
+    """Resolved lyrics payload ready for room state and client broadcast."""
+
+    trackUri: str | None
+    status: LyricsStatus
+    data: str | None = None
+    format: LyricsFormat | None = None
+    syncType: LyricsSyncType = "none"
+    sourceLabel: str | None = None
+    sourceUrl: str | None = None
+    isrc: str | None = None
+    updatedAt: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "trackUri": self.trackUri,
+            "status": self.status,
+            "data": self.data,
+            "format": self.format,
+            "syncType": self.syncType,
+            "sourceLabel": self.sourceLabel,
+            "sourceUrl": self.sourceUrl,
+            "isrc": self.isrc,
+            "updatedAt": self.updatedAt or int(time.time() * 1000),
+        }
+
+
+@dataclass
+class _CacheEntry:
+    result: LyricsResult
+    expires_at: float | None  # None means no TTL expiration (evicted only by LRU)
+
+
+def clean_track_title(title: str) -> str:
+    """Clean Spotify edition suffixes and platform noise while preserving Remix/Live/Acoustic."""
+    if not title:
+        return ""
+    cleaned = _FEAT_WITH_RE.sub("", title)
+    cleaned = _NOISE_TAGS_RE.sub("", cleaned)
+    cleaned = _PAREN_EDITION_RE.sub("", cleaned)
+    cleaned = _SPOTIFY_HYPHEN_EDITION_RE.sub("", cleaned)
+    return _WHITESPACE_RE.sub(" ", cleaned).strip()
+
+
+def extract_featured_artists(title: str) -> list[str]:
+    """Extract featured artist names from parenthetical feat/with clauses."""
+    if not title:
+        return []
+    artists: list[str] = []
+    for match in _FEAT_WITH_RE.finditer(title):
+        group = match.group(1)
+        if not group:
+            continue
+        for part in re.split(r"[,/&+]|\band\b", group, flags=re.IGNORECASE):
+            cleaned = part.strip()
+            if cleaned:
+                artists.append(cleaned)
+    return artists
+
+
+def normalize_to_comma_separated(artist: str) -> str:
+    """Normalize multi-artist separators into comma-separated names."""
+    if not artist:
+        return ""
+    s = re.sub(r"\s+&\s+", ", ", artist)
+    s = re.sub(r"\s*\+\s*", ", ", s)
+    s = re.sub(r"\s+/\s+", ", ", s)
+    s = re.sub(r"\s+(?:feat\.?|ft\.?|featuring|vs\.?)\s+", ", ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+and\s+", ", ", s, flags=re.IGNORECASE)
+    parts = [p.strip() for p in s.split(",") if p.strip()]
+    return ", ".join(parts)
+
+
+def get_primary_artist(artist: str) -> str:
+    """Return the first/primary artist name."""
+    if not artist:
+        return ""
+    comma = normalize_to_comma_separated(artist)
+    return comma.split(",")[0].strip() if comma else artist.strip()
+
+
+def split_artists(artist: str) -> list[str]:
+    """Split an artist credit string into distinct artist names."""
+    if not artist:
+        return []
+    return [part.strip() for part in _ARTIST_SPLIT_RE.split(artist) if part.strip()]
+
+
+def get_artist_variations(artist: str) -> list[str]:
+    """Return prioritized artist query strings: comma-normalized, raw, primary."""
+    comma = normalize_to_comma_separated(artist)
+    raw = artist.strip()
+    primary = get_primary_artist(artist)
+    variations: list[str] = []
+    for candidate in (comma, raw, primary):
+        if candidate and candidate not in variations:
+            variations.append(candidate)
+    return variations
+
+
+def normalize_simple(text: str) -> str:
+    """Lowercase and strip punctuation/underscores for token-safe comparison."""
+    if not text:
+        return ""
+    # Replace punctuation and underscores with spaces while keeping Unicode letters/numbers.
+    cleaned = _NON_ALNUM_RE.sub(" ", text.lower()).replace("_", " ")
+    return _WHITESPACE_RE.sub(" ", cleaned).strip()
+
+
+def match_artist_strict(query: str, candidate: str) -> bool:
+    """Match query and candidate artist with entity boundaries and tribute rejection."""
+    if not query or not candidate:
+        return False
+    q_norm = normalize_simple(query)
+    c_norm = normalize_simple(candidate)
+    if not q_norm or not c_norm:
+        return False
+
+    if not _TRIBUTE_RE.search(q_norm) and _TRIBUTE_RE.search(c_norm):
+        return False
+
+    if q_norm == c_norm:
+        return True
+
+    q_list = [normalize_simple(a) for a in split_artists(query)]
+    q_list = [a for a in q_list if a]
+    c_list = [normalize_simple(a) for a in split_artists(candidate)]
+    c_list = [a for a in c_list if a]
+
+    if any(c == q_norm for c in c_list):
+        return True
+    if any(q == c_norm for q in q_list):
+        return True
+    if q_list and c_list and q_list[0] == c_list[0]:
+        return True
+    if len(q_list) > 1 and len(c_list) > 1 and all(q in c_list for q in q_list):
+        return True
+
+    return False
+
+
+def clean_title_for_match(title: str) -> str:
+    """Clean a title for matching by stripping edition suffixes, parens, and punctuation."""
+    if not title:
+        return ""
+    stripped = _SPOTIFY_HYPHEN_EDITION_RE.sub("", title)
+    stripped = _ALL_PARENS_RE.sub("", stripped)
+    return normalize_simple(stripped)
+
+
+def match_title_strict(query: str, candidate: str) -> bool:
+    """Match query title and candidate title with strict single-word and 75% multi-word overlap."""
+    if not query or not candidate:
+        return False
+    q_clean = clean_title_for_match(query)
+    c_clean = clean_title_for_match(candidate)
+    if not q_clean or not c_clean:
+        return False
+    if q_clean == c_clean:
+        return True
+
+    q_tokens = q_clean.split()
+    c_tokens = c_clean.split()
+    if not q_tokens or not c_tokens:
+        return False
+
+    if len(q_tokens) == 1:
+        return len(c_tokens) == 1 and c_tokens[0] == q_tokens[0]
+
+    c_set = set(c_tokens)
+    common = sum(1 for tok in q_tokens if tok in c_set)
+    return (common / len(q_tokens)) >= 0.75
+
+
+def detect_format_and_sync(
+    raw_lyrics: str,
+    hint_sync: str | None = None,
+) -> tuple[LyricsFormat, LyricsSyncType]:
+    """Detect lyrics format (ttml/lrc/plain) and synchronization granularity (word/line/none)."""
+    trimmed = raw_lyrics.strip()
+    lower = trimmed.lower()
+    if "<tt" in lower or "<p " in lower or "<p>" in lower:
+        fmt: LyricsFormat = "ttml"
+        if hint_sync == "word" or _TTML_SPAN_BEGIN_RE.search(trimmed):
+            return fmt, "word"
+        return fmt, "line"
+
+    if _LRC_LINE_RE.search(trimmed):
+        fmt = "lrc"
+        if hint_sync == "word" or _LRC_WORD_RE.search(trimmed):
+            return fmt, "word"
+        return fmt, "line"
+
+    return "plain", "none"
+
+
+def _validate_lrc_red_url(raw_url: str | None) -> str | None:
+    """Allow only https://lrc.red/... URLs (or safe relative paths on lrc.red)."""
+    if not raw_url:
+        return None
+    text = raw_url.strip()
+    if not text:
+        return None
+    if text.startswith("/"):
+        return urljoin(LRC_RED_BASE, text)
+    parsed = urlparse(text)
+    if parsed.scheme == "https" and parsed.netloc.lower() == "lrc.red":
+        return text
+    return None
+
+
+def _duration_matches(candidate_sec: float | int | None, target_sec: float | None) -> bool:
+    if not target_sec or target_sec <= 0:
+        return True
+    if candidate_sec is None or candidate_sec <= 0:
+        return False
+    return abs(float(candidate_sec) - float(target_sec)) <= DURATION_TOLERANCE_SEC
+
+
+class LyricsService:
+    """Host-side lyrics resolver with LRC.red -> Deezer ISRC -> LRCLib waterfall and LRU cache."""
+
+    def __init__(
+        self,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+        max_cache_entries: int = DEFAULT_CACHE_MAX_ENTRIES,
+        not_found_ttl_sec: float = DEFAULT_NOT_FOUND_TTL_SEC,
+        error_ttl_sec: float = DEFAULT_ERROR_TTL_SEC,
+        timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC,
+    ) -> None:
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.AsyncClient(
+            timeout=timeout_sec,
+            follow_redirects=True,
+            headers={"User-Agent": USER_AGENT},
+        )
+        self._max_cache_entries = max(1, max_cache_entries)
+        self._not_found_ttl_sec = not_found_ttl_sec
+        self._error_ttl_sec = error_ttl_sec
+        self._cache: OrderedDict[str, _CacheEntry] = OrderedDict()
+        self._inflight: dict[str, asyncio.Task[LyricsResult]] = {}
+
+    async def close(self) -> None:
+        """Cancel any in-flight lookups and close the owned HTTP client."""
+        for task in list(self._inflight.values()):
+            task.cancel()
+        self._inflight.clear()
+        if self._owns_client:
+            await self._client.aclose()
+
+    def _cache_key(self, track_uri: str | None, title: str, artist: str) -> str:
+        if track_uri:
+            return track_uri
+        return f"meta:{normalize_simple(artist)}|{normalize_simple(title)}"
+
+    def get_cached(
+        self,
+        track_uri: str | None,
+        title: str = "",
+        artist: str = "",
+    ) -> LyricsResult | None:
+        """Return a fresh cached result if present, else None."""
+        key = self._cache_key(track_uri, title, artist)
+        entry = self._cache.get(key)
+        if entry is None:
+            return None
+        if entry.expires_at is not None and time.monotonic() >= entry.expires_at:
+            self._cache.pop(key, None)
+            return None
+        self._cache.move_to_end(key)
+        return entry.result
+
+    def _put_cache(self, key: str, result: LyricsResult) -> None:
+        expires_at: float | None = None
+        if result.status == "not_found":
+            expires_at = time.monotonic() + self._not_found_ttl_sec
+        elif result.status == "error":
+            expires_at = time.monotonic() + self._error_ttl_sec
+
+        self._cache[key] = _CacheEntry(result=result, expires_at=expires_at)
+        self._cache.move_to_end(key)
+        while len(self._cache) > self._max_cache_entries:
+            self._cache.popitem(last=False)
+
+    async def resolve(
+        self,
+        *,
+        track_uri: str | None,
+        title: str,
+        artist: str,
+        duration_ms: int = 0,
+    ) -> LyricsResult:
+        """Resolve lyrics for a track with single-flight coalescing and LRU caching."""
+        clean_title = (title or "").strip()
+        clean_artist = (artist or "").strip()
+        if not clean_title or not clean_artist:
+            return LyricsResult(
+                trackUri=track_uri,
+                status="not_found",
+                updatedAt=int(time.time() * 1000),
+            )
+
+        cached = self.get_cached(track_uri, clean_title, clean_artist)
+        if cached is not None:
+            return cached
+
+        key = self._cache_key(track_uri, clean_title, clean_artist)
+        existing_task = self._inflight.get(key)
+        if existing_task is not None:
+            return await asyncio.shield(existing_task)
+
+        duration_sec = duration_ms / 1000.0 if duration_ms > 0 else None
+        task = asyncio.create_task(
+            self._resolve_waterfall(track_uri, clean_title, clean_artist, duration_sec)
+        )
+        self._inflight[key] = task
+        try:
+            result = await task
+            self._put_cache(key, result)
+            return result
+        finally:
+            if self._inflight.get(key) is task:
+                self._inflight.pop(key, None)
+
+    def prefetch(
+        self,
+        *,
+        track_uri: str | None,
+        title: str,
+        artist: str,
+        duration_ms: int = 0,
+    ) -> None:
+        """Warm the LRU cache for an upcoming track without blocking callers."""
+        if not title or not artist:
+            return
+        if self.get_cached(track_uri, title, artist) is not None:
+            return
+        key = self._cache_key(track_uri, title, artist)
+        if key in self._inflight:
+            return
+
+        async def _run() -> None:
+            try:
+                await self.resolve(
+                    track_uri=track_uri,
+                    title=title,
+                    artist=artist,
+                    duration_ms=duration_ms,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Lyrics prefetch failed for %s: %s", track_uri or title, exc)
+
+        asyncio.create_task(_run())
+
+    async def _resolve_waterfall(
+        self,
+        track_uri: str | None,
+        title: str,
+        artist: str,
+        duration_sec: float | None,
+    ) -> LyricsResult:
+        """Execute the 3-step host waterfall: LRC.red search -> Deezer ISRC -> LRCLib."""
+        best_line: LyricsResult | None = None
+        best_plain: LyricsResult | None = None
+        tried_isrcs: set[str] = set()
+        had_network_error = False
+
+        # Step 1: LRC.red Single-Query Search
+        step1, step1_isrc, step1_err = await self._fetch_lrc_red_search(
+            track_uri, title, artist, duration_sec
+        )
+        if step1_isrc:
+            tried_isrcs.add(step1_isrc)
+        had_network_error = had_network_error or step1_err
+        if step1 is not None:
+            if step1.syncType == "word":
+                return step1
+            if step1.syncType == "line":
+                best_line = step1
+            elif best_plain is None:
+                best_plain = step1
+
+        # Step 2: Deezer ISRC Bridge -> LRC.red Direct TTML
+        # Run if we don't have word-synced lyrics yet (can upgrade a miss or line-sync to word-sync).
+        deezer_isrc, deezer_err = await self._fetch_deezer_isrc(title, artist, duration_sec)
+        had_network_error = had_network_error or deezer_err
+        if deezer_isrc and deezer_isrc not in tried_isrcs:
+            tried_isrcs.add(deezer_isrc)
+            step2, step2_err = await self._fetch_lrc_red_by_isrc(track_uri, deezer_isrc)
+            had_network_error = had_network_error or step2_err
+            if step2 is not None:
+                if step2.syncType == "word":
+                    return step2
+                if step2.syncType == "line" and best_line is None:
+                    best_line = step2
+                elif best_plain is None:
+                    best_plain = step2
+
+        # If LRC.red already gave us line-synced lyrics, stop here without calling LRCLib.
+        if best_line is not None:
+            return best_line
+
+        # Step 3: LRCLib Fallback
+        step3, step3_err = await self._fetch_lrclib(track_uri, title, artist, duration_sec)
+        had_network_error = had_network_error or step3_err
+        if step3 is not None:
+            if step3.syncType in ("word", "line"):
+                return step3
+            if best_plain is None:
+                best_plain = step3
+
+        if best_plain is not None:
+            return best_plain
+
+        return LyricsResult(
+            trackUri=track_uri,
+            status="error" if had_network_error else "not_found",
+            updatedAt=int(time.time() * 1000),
+        )
+
+    async def _fetch_lrc_red_search(
+        self,
+        track_uri: str | None,
+        title: str,
+        artist: str,
+        duration_sec: float | None,
+    ) -> tuple[LyricsResult | None, str | None, bool]:
+        clean_song = clean_track_title(title)
+        primary = get_primary_artist(artist)
+        if not clean_song or not primary:
+            return None, None, False
+
+        base_query_track = _ALL_PARENS_RE.sub("", clean_song).strip() or clean_song
+        try:
+            res = await self._client.get(
+                LRC_RED_SEARCH_URL,
+                params={"track": base_query_track, "artist": primary},
+                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+            )
+        except Exception as exc:
+            logger.debug("[LRC.red Search] Network error for %r: %s", title, exc)
+            return None, None, True
+
+        if res.status_code != 200:
+            logger.debug("[LRC.red Search] HTTP %d for %r", res.status_code, title)
+            return None, None, res.status_code >= 500 or res.status_code == 429
+
+        try:
+            payload = res.json()
+        except Exception:
+            return None, None, False
+
+        results = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(results, list) or not results:
+            return None, None, False
+
+        valid = [
+            r
+            for r in results
+            if isinstance(r, dict)
+            and (
+                match_artist_strict(artist, str(r.get("artist_name") or ""))
+                or match_artist_strict(primary, str(r.get("artist_name") or ""))
+            )
+            and match_title_strict(clean_song, str(r.get("track_name") or ""))
+        ]
+        if not valid:
+            return None, None, False
+
+        # Prefer word-synced within ±7s, then word-synced, then line-synced within ±7s, then first valid.
+        def _rank(item: dict[str, Any]) -> tuple[int, int]:
+            is_word = 1 if item.get("timing_type") == "word" else 0
+            dur_ok = 1 if _duration_matches(item.get("duration"), duration_sec) else 0
+            return (is_word, dur_ok)
+
+        best = max(valid, key=_rank)
+        isrc = str(best.get("isrc") or best.get("id") or "").strip().upper() or None
+        raw_lyrics_url = best.get("lyricsUrl")
+        lyrics_url = _validate_lrc_red_url(
+            str(raw_lyrics_url) if raw_lyrics_url else (f"{LRC_RED_BASE}/s/{isrc}.ttml" if isrc else None)
+        )
+        if not lyrics_url:
+            return None, isrc, False
+
+        try:
+            ttml_res = await self._client.get(
+                lyrics_url,
+                headers={"User-Agent": USER_AGENT, "Accept": "application/xml, text/plain, */*"},
+            )
+        except Exception as exc:
+            logger.debug("[LRC.red Search] TTML fetch error (%s): %s", lyrics_url, exc)
+            return None, isrc, True
+
+        if ttml_res.status_code != 200:
+            return None, isrc, ttml_res.status_code >= 500 or ttml_res.status_code == 429
+
+        ttml = ttml_res.text.strip()
+        if not ttml or "<p" not in ttml.lower():
+            return None, isrc, False
+
+        fmt, sync_type = detect_format_and_sync(ttml, str(best.get("timing_type") or ""))
+        logger.debug(
+            "[LRC.red Search] Hit for %r by %r (sync=%s, isrc=%s)",
+            title,
+            artist,
+            sync_type,
+            isrc,
+        )
+        return (
+            LyricsResult(
+                trackUri=track_uri,
+                status="ready",
+                data=ttml,
+                format=fmt,
+                syncType=sync_type,
+                sourceLabel="LRC.red",
+                sourceUrl=LRC_RED_BASE,
+                isrc=isrc,
+                updatedAt=int(time.time() * 1000),
+            ),
+            isrc,
+            False,
+        )
+
+    async def _fetch_deezer_isrc(
+        self,
+        title: str,
+        artist: str,
+        duration_sec: float | None,
+    ) -> tuple[str | None, bool]:
+        clean_song = clean_track_title(title)
+        featured = extract_featured_artists(title)
+        primary = get_primary_artist(artist)
+        query = " ".join(p for p in [primary, clean_song, *featured] if p).strip()
+        if not query:
+            return None, False
+
+        try:
+            res = await self._client.get(
+                DEEZER_SEARCH_URL,
+                params={"q": query, "limit": "5"},
+                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+            )
+        except Exception as exc:
+            logger.debug("[Deezer] Network error for %r: %s", query, exc)
+            return None, True
+
+        if res.status_code != 200:
+            return None, res.status_code >= 500 or res.status_code == 429
+
+        try:
+            payload = res.json()
+        except Exception:
+            return None, False
+
+        items = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(items, list) or not items:
+            return None, False
+
+        candidates = [
+            item
+            for item in items
+            if isinstance(item, dict)
+            and (
+                match_artist_strict(artist, str((item.get("artist") or {}).get("name") or ""))
+                or match_artist_strict(primary, str((item.get("artist") or {}).get("name") or ""))
+            )
+            and match_title_strict(clean_song, str(item.get("title") or ""))
+        ]
+        if not candidates:
+            return None, False
+
+        # Strict duration guard: when Spotify duration is known, reject candidates outside ±7s.
+        if duration_sec and duration_sec > 0:
+            duration_matches = [
+                c for c in candidates if _duration_matches(c.get("duration"), duration_sec)
+            ]
+            if not duration_matches:
+                logger.debug(
+                    "[Deezer] Rejected %d candidate(s) for %r due to duration mismatch (target=%.1fs)",
+                    len(candidates),
+                    title,
+                    duration_sec,
+                )
+                return None, False
+            best = min(
+                duration_matches,
+                key=lambda c: abs(float(c.get("duration") or 0) - duration_sec),
+            )
+        else:
+            best = candidates[0]
+
+        isrc = str(best.get("isrc") or "").strip().upper()
+        return (isrc or None), False
+
+    async def _fetch_lrc_red_by_isrc(
+        self,
+        track_uri: str | None,
+        isrc: str,
+    ) -> tuple[LyricsResult | None, bool]:
+        if not isrc:
+            return None, False
+        url = f"{LRC_RED_BASE}/s/{isrc}.ttml"
+        try:
+            res = await self._client.get(
+                url,
+                headers={"User-Agent": USER_AGENT, "Accept": "application/xml, text/plain, */*"},
+            )
+        except Exception as exc:
+            logger.debug("[LRC.red ISRC] Network error for %s: %s", isrc, exc)
+            return None, True
+
+        if res.status_code != 200:
+            return None, res.status_code >= 500 or res.status_code == 429
+
+        ttml = res.text.strip()
+        if not ttml or "<p" not in ttml.lower():
+            return None, False
+
+        fmt, sync_type = detect_format_and_sync(ttml)
+        logger.debug("[LRC.red ISRC] Hit for ISRC=%s (sync=%s)", isrc, sync_type)
+        return (
+            LyricsResult(
+                trackUri=track_uri,
+                status="ready",
+                data=ttml,
+                format=fmt,
+                syncType=sync_type,
+                sourceLabel="LRC.red",
+                sourceUrl=LRC_RED_BASE,
+                isrc=isrc,
+                updatedAt=int(time.time() * 1000),
+            ),
+            False,
+        )
+
+    async def _fetch_lrclib(
+        self,
+        track_uri: str | None,
+        title: str,
+        artist: str,
+        duration_sec: float | None,
+    ) -> tuple[LyricsResult | None, bool]:
+        clean_song = clean_track_title(title)
+        if not clean_song or not artist:
+            return None, False
+
+        had_network_error = False
+        best_plain: LyricsResult | None = None
+
+        for artist_query in get_artist_variations(artist):
+            params: dict[str, str] = {
+                "track_name": clean_song,
+                "artist_name": artist_query,
+            }
+            if duration_sec and duration_sec > 0:
+                params["duration"] = str(round(duration_sec))
+
+            try:
+                res = await self._client.get(
+                    LRCLIB_GET_URL,
+                    params=params,
+                    headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                )
+            except Exception as exc:
+                logger.debug("[LRCLib] Network error for %r: %s", clean_song, exc)
+                had_network_error = True
+                continue
+
+            if res.status_code == 404:
+                continue
+            if res.status_code != 200:
+                if res.status_code >= 500 or res.status_code == 429:
+                    had_network_error = True
+                continue
+
+            try:
+                payload = res.json()
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+
+            cand_artist = str(payload.get("artistName") or "")
+            cand_track = str(payload.get("trackName") or "")
+            if cand_artist and not match_artist_strict(artist, cand_artist):
+                continue
+            if cand_track and not match_title_strict(clean_song, cand_track):
+                continue
+
+            synced = payload.get("syncedLyrics")
+            if isinstance(synced, str) and synced.strip():
+                fmt, sync_type = detect_format_and_sync(synced)
+                return (
+                    LyricsResult(
+                        trackUri=track_uri,
+                        status="ready",
+                        data=synced.strip(),
+                        format=fmt,
+                        syncType=sync_type,
+                        sourceLabel="LRCLib",
+                        sourceUrl="https://lrclib.net",
+                        updatedAt=int(time.time() * 1000),
+                    ),
+                    False,
+                )
+
+            plain = payload.get("plainLyrics")
+            if isinstance(plain, str) and plain.strip() and best_plain is None:
+                best_plain = LyricsResult(
+                    trackUri=track_uri,
+                    status="ready",
+                    data=plain.strip(),
+                    format="plain",
+                    syncType="none",
+                    sourceLabel="LRCLib",
+                    sourceUrl="https://lrclib.net",
+                    updatedAt=int(time.time() * 1000),
+                )
+
+        return best_plain, had_network_error

@@ -235,6 +235,46 @@ class NowPlaying:
 
 
 @dataclass
+class LyricsState:
+    trackUri: str | None = None
+    status: Literal["idle", "loading", "ready", "not_found", "error"] = "idle"
+    data: str | None = None
+    format: Literal["ttml", "lrc", "plain"] | None = None
+    syncType: Literal["word", "line", "none"] = "none"
+    sourceLabel: str | None = None
+    sourceUrl: str | None = None
+    isrc: str | None = None
+    updatedAt: int = field(default_factory=lambda: int(time.time() * 1000))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "trackUri": self.trackUri,
+            "status": self.status,
+            "data": self.data,
+            "format": self.format,
+            "syncType": self.syncType,
+            "sourceLabel": self.sourceLabel,
+            "sourceUrl": self.sourceUrl,
+            "isrc": self.isrc,
+            "updatedAt": self.updatedAt,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LyricsState:
+        return cls(
+            trackUri=data.get("trackUri"),
+            status=data.get("status", "idle"),
+            data=data.get("data"),
+            format=data.get("format"),
+            syncType=data.get("syncType", "none"),
+            sourceLabel=data.get("sourceLabel"),
+            sourceUrl=data.get("sourceUrl"),
+            isrc=data.get("isrc"),
+            updatedAt=int(data.get("updatedAt") or int(time.time() * 1000)),
+        )
+
+
+@dataclass
 class HandoffSession:
     token: str
     createdBy: str
@@ -261,6 +301,7 @@ class RoomState:
         self.activeDeviceId: str | None = None
         self.activeDeviceName: str | None = None
         self.nowPlaying: NowPlaying = NowPlaying()
+        self.lyrics: LyricsState = LyricsState()
         self.permissions: Permissions = Permissions()
         self.members: dict[str, Member] = {}
         self.queue: list[QueueItem] = []
@@ -807,6 +848,7 @@ class RoomState:
             "activeDeviceId": self.activeDeviceId,
             "activeDeviceName": self.activeDeviceName,
             "nowPlaying": self.nowPlaying.to_dict(),
+            "lyrics": self.lyrics.to_dict(),
             "permissions": self.permissions.to_dict(),
             "members": {mid: m.to_dict() for mid, m in self.members.items() if not m.isBanned},
             "queue": self.visible_queue_for(member),

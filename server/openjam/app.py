@@ -26,8 +26,9 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .authz import AuthzAction, authorize
+from .lyrics import LyricsService
 from .spotify import SpotifyService
-from .state import Member, QueueItem, RoomState, SkipMode
+from .state import LyricsState, Member, QueueItem, RoomState, SkipMode
 
 logger = logging.getLogger("openjam.app")
 
@@ -188,11 +189,15 @@ def _client_ip(request: Request) -> str:
 def create_app(
     state: RoomState | None = None,
     spotify: SpotifyService | None = None,
+    lyrics: LyricsService | None = None,
     on_handoff_complete: Callable[[str], Awaitable[None]] | None = None,
 ) -> FastAPI:
     """Create and configure the OpenJam FastAPI application."""
     room_state = state or RoomState()
     broadcaster = SSEBroadcaster()
+    lyrics_svc = lyrics or LyricsService()
+    lyrics_tasks: set[asyncio.Task[None]] = set()
+    last_lyrics_sig: tuple[str | None, str, str] | None = None
 
     async def _broadcast_queue() -> None:
         await broadcaster.broadcast_per_member(
@@ -200,8 +205,82 @@ def create_app(
             lambda mid: room_state.queue_payload(room_state.members.get(mid) if mid else None),
         )
 
+    async def _sync_lyrics_for_now_playing(now_playing: dict[str, Any]) -> None:
+        nonlocal last_lyrics_sig
+        track_uri = now_playing.get("trackUri")
+        title = str(now_playing.get("title") or "").strip()
+        artist = str(now_playing.get("artist") or "").strip()
+        duration_ms = int(now_playing.get("durationMs") or 0)
+
+        if not track_uri:
+            sig: tuple[str | None, str, str] = (None, "", "")
+            if last_lyrics_sig == sig and room_state.lyrics.status == "idle":
+                return
+            last_lyrics_sig = sig
+            room_state.lyrics = LyricsState()
+            await broadcaster.broadcast("lyrics_updated", room_state.lyrics.to_dict())
+            return
+
+        if not title or not artist:
+            # Wait for SpotAPI Catalogue metadata before querying lyrics providers.
+            if room_state.lyrics.trackUri != track_uri:
+                room_state.lyrics = LyricsState(trackUri=track_uri, status="loading")
+                await broadcaster.broadcast("lyrics_updated", room_state.lyrics.to_dict())
+            return
+
+        sig = (track_uri, title, artist)
+        if last_lyrics_sig == sig and room_state.lyrics.trackUri == track_uri:
+            return
+        last_lyrics_sig = sig
+
+        cached = lyrics_svc.get_cached(track_uri, title, artist)
+        if cached is not None:
+            room_state.lyrics = LyricsState.from_dict(cached.to_dict())
+            await broadcaster.broadcast("lyrics_updated", room_state.lyrics.to_dict())
+            return
+
+        room_state.lyrics = LyricsState(trackUri=track_uri, status="loading")
+        await broadcaster.broadcast("lyrics_updated", room_state.lyrics.to_dict())
+
+        async def _resolve_and_broadcast() -> None:
+            try:
+                result = await lyrics_svc.resolve(
+                    track_uri=track_uri,
+                    title=title,
+                    artist=artist,
+                    duration_ms=duration_ms,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Host lyrics resolution failed for %s: %s", track_uri, exc)
+                if room_state.nowPlaying.trackUri != track_uri:
+                    return
+                room_state.lyrics = LyricsState(trackUri=track_uri, status="error")
+                await broadcaster.broadcast("lyrics_updated", room_state.lyrics.to_dict())
+                return
+
+            # Guard against track skips that happened while the lookup was in flight.
+            if room_state.nowPlaying.trackUri != track_uri:
+                return
+            room_state.lyrics = LyricsState.from_dict(result.to_dict())
+            await broadcaster.broadcast("lyrics_updated", room_state.lyrics.to_dict())
+
+        task = asyncio.create_task(_resolve_and_broadcast())
+        lyrics_tasks.add(task)
+        task.add_done_callback(lyrics_tasks.discard)
+
+    def _on_track_prefetch(item: QueueItem) -> None:
+        lyrics_svc.prefetch(
+            track_uri=item.trackUri,
+            title=item.title,
+            artist=item.artist,
+            duration_ms=item.durationMs,
+        )
+
     async def _on_now_playing_change(now_playing: dict[str, Any]) -> None:
         await broadcaster.broadcast("now_playing", now_playing)
+        await _sync_lyrics_for_now_playing(now_playing)
 
     async def _on_queue_change() -> None:
         await _broadcast_queue()
@@ -214,6 +293,7 @@ def create_app(
         on_now_playing_change=_on_now_playing_change,
         on_queue_change=_on_queue_change,
         on_device_change=_on_device_change,
+        on_track_prefetch=_on_track_prefetch,
     )
     if spotify is not None:
         if spotify_svc.on_now_playing_change is None:
@@ -222,11 +302,21 @@ def create_app(
             spotify_svc.on_queue_change = _on_queue_change
         if spotify_svc.on_device_change is None:
             spotify_svc.on_device_change = _on_device_change
+        if spotify_svc.on_track_prefetch is None:
+            spotify_svc.on_track_prefetch = _on_track_prefetch
 
     app = FastAPI(title="OpenJam Host API", version=__version__)
     app.state.room_state = room_state
     app.state.broadcaster = broadcaster
     app.state.spotify = spotify_svc
+    app.state.lyrics = lyrics_svc
+
+    @app.on_event("shutdown")
+    async def _shutdown_lyrics() -> None:
+        for task in list(lyrics_tasks):
+            task.cancel()
+        lyrics_tasks.clear()
+        await lyrics_svc.close()
 
     app.add_middleware(
         CORSMiddleware,
@@ -298,6 +388,11 @@ def create_app(
     async def get_snapshot(member: Member = Depends(_extract_member)) -> dict[str, Any]:
         _enforce(member, "queue:read")
         return room_state.snapshot(member)
+
+    @app.get("/api/lyrics")
+    async def get_lyrics(member: Member = Depends(_extract_member)) -> dict[str, Any]:
+        _enforce(member, "queue:read")
+        return room_state.lyrics.to_dict()
 
     @app.websocket("/api/ws")
     async def websocket_events(ws: WebSocket, token: str | None = Query(default=None)) -> None:

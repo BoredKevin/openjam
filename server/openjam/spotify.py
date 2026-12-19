@@ -177,11 +177,13 @@ class SpotifyService:
         on_now_playing_change: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_queue_change: Callable[[], Awaitable[None]] | None = None,
         on_device_change: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        on_track_prefetch: Callable[[QueueItem], None] | None = None,
     ) -> None:
         self.state = state
         self.on_now_playing_change = on_now_playing_change
         self.on_queue_change = on_queue_change
         self.on_device_change = on_device_change
+        self.on_track_prefetch = on_track_prefetch
         self.client: AsyncClient | None = None
         self.player: Player | None = None
         self._player_task: asyncio.Task[None] | None = None
@@ -520,8 +522,11 @@ class SpotifyService:
 
         dispatched_at = (now_ms / 1000.0) if now_ms is not None else None
         locked = self.state.mark_item_locked(candidate.id, now=dispatched_at)
-        if locked is not None and self.on_queue_change is not None:
-            await self.on_queue_change()
+        if locked is not None:
+            if self.on_track_prefetch is not None:
+                self.on_track_prefetch(locked)
+            if self.on_queue_change is not None:
+                await self.on_queue_change()
         return locked
 
     async def resume_from_handoff(
