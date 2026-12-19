@@ -10,7 +10,7 @@ import pytest
 from openjam.tunnel import TunnelManager, TunnelRegistration
 
 
-async def _make_fake_proc(tunnel_url: str) -> MagicMock:
+async def _make_fake_proc(tunnel_url: str, *, include_connected: bool = False) -> MagicMock:
     fake_proc = MagicMock()
     fake_proc.returncode = None
     fake_proc.terminate = MagicMock()
@@ -24,12 +24,14 @@ async def _make_fake_proc(tunnel_url: str) -> MagicMock:
         reader.feed_eof()
         return reader
 
-    fake_proc.stderr = await _make_reader(
-        [
-            f"2026-12-07T12:00:00Z INF |  {tunnel_url}      |\n".encode(),
-            b"",
-        ]
-    )
+    stderr_lines = [f"2026-12-07T12:00:00Z INF |  {tunnel_url}      |\n".encode()]
+    if include_connected:
+        stderr_lines.append(
+            b"2026-12-07T12:00:01Z INF Registered tunnel connection connIndex=0\n"
+        )
+    stderr_lines.append(b"")
+
+    fake_proc.stderr = await _make_reader(stderr_lines)
     fake_proc.stdout = await _make_reader([b""])
     return fake_proc
 
@@ -80,6 +82,43 @@ async def test_tunnel_manager_register_and_revoke() -> None:
             headers={"Authorization": "Bearer secret-revoke-token"},
         )
         fake_proc.terminate.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_tunnel_manager_retries_on_422_health_check() -> None:
+    mgr = TunnelManager(port=8000, broker_url="https://jam.bkev.in")
+    fake_proc = await _make_fake_proc(
+        "https://propagating-tunnel-9999.trycloudflare.com",
+        include_connected=True,
+    )
+
+    mock_client = AsyncMock()
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+
+    fail_422 = MagicMock(
+        status_code=422,
+        text='{"error":"Tunnel health check failed (expected HTTP 200 with { app: \'openjam\' })"}',
+    )
+    ok_resp = MagicMock(status_code=201, text="{}")
+    ok_resp.json.return_value = {
+        "code": "123456",
+        "revokeToken": "retry-token",
+        "expiresInSec": 7200,
+    }
+
+    mock_client.post = AsyncMock(side_effect=[fail_422, fail_422, ok_resp])
+
+    with (
+        patch("asyncio.create_subprocess_exec", AsyncMock(return_value=fake_proc)),
+        patch("httpx.AsyncClient", return_value=mock_client),
+        patch("openjam.tunnel.BROKER_RETRY_DELAYS_SEC", (0.01, 0.01, 0.01)),
+        patch("asyncio.sleep", AsyncMock()),
+    ):
+        reg = await mgr.start(timeout_sec=5.0)
+        assert reg.code == "123456"
+        assert mock_client.post.await_count == 3
+        await mgr.stop(revoke=False)
 
 
 @pytest.mark.asyncio

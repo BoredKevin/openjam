@@ -18,6 +18,7 @@ logger = logging.getLogger("openjam.tunnel")
 
 TRYCLOUDFLARE_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 HEARTBEAT_INTERVAL_SEC = 3600  # 60 minutes
+BROKER_RETRY_DELAYS_SEC = (1.5, 2.0, 2.5, 3.0, 3.0)
 
 
 @dataclass
@@ -37,6 +38,15 @@ def _cloudflared_bin() -> str:
         if bundled.exists():
             return str(bundled)
     return shutil.which(name) or name
+
+
+def _is_retryable_broker_error(resp: httpx.Response) -> bool:
+    """Return True when the broker failed because the quick tunnel route is still propagating."""
+    if resp.status_code in (502, 503, 504):
+        return True
+    if resp.status_code == 422 and "health check" in resp.text.lower():
+        return True
+    return False
 
 
 class TunnelManager:
@@ -109,7 +119,7 @@ class TunnelManager:
         if edge_connected:
             # Skip local DNS probing (Windows/ISP DNS often negatively caches new trycloudflare hosts);
             # let Cloudflare's edge broker verify /api/health directly after a brief propagation settle.
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(2.0)
         else:
             await self._wait_for_tunnel_ready(tunnel_url, timeout_sec=6.0)
         return tunnel_url
@@ -154,10 +164,28 @@ class TunnelManager:
 
     async def _register_with_broker(self, tunnel_url: str) -> TunnelRegistration:
         endpoint = f"{self.broker_url}/api/register"
+        max_attempts = len(BROKER_RETRY_DELAYS_SEC) + 1
         async with httpx.AsyncClient(timeout=10.0) as client:
             last_resp: httpx.Response | None = None
-            for attempt in range(4):
-                resp = await client.post(endpoint, json={"tunnelUrl": tunnel_url})
+            last_exc: Exception | None = None
+            for attempt in range(max_attempts):
+                try:
+                    resp = await client.post(endpoint, json={"tunnelUrl": tunnel_url})
+                except httpx.RequestError as exc:
+                    last_exc = exc
+                    if attempt < len(BROKER_RETRY_DELAYS_SEC):
+                        delay = BROKER_RETRY_DELAYS_SEC[attempt]
+                        logger.info(
+                            "Broker request error (%s); retrying (%d/%d) in %.1fs...",
+                            exc,
+                            attempt + 1,
+                            max_attempts,
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    break
+
                 if resp.status_code < 400:
                     data = resp.json()
                     return TunnelRegistration(
@@ -167,16 +195,24 @@ class TunnelManager:
                         expires_in_sec=int(data.get("expiresInSec", 7200)),
                     )
                 last_resp = resp
-                # Retry briefly if Cloudflare edge route is still propagating (502/503)
-                if resp.status_code in (502, 503) and attempt < 3:
-                    await asyncio.sleep(1.5)
+                if _is_retryable_broker_error(resp) and attempt < len(BROKER_RETRY_DELAYS_SEC):
+                    delay = BROKER_RETRY_DELAYS_SEC[attempt]
+                    logger.info(
+                        "Tunnel still propagating on Cloudflare edge (HTTP %d, attempt %d/%d); retrying in %.1fs...",
+                        resp.status_code,
+                        attempt + 1,
+                        max_attempts,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
                     continue
                 break
             await self.stop(revoke=False)
-            assert last_resp is not None
-            raise RuntimeError(
-                f"Broker registration failed ({last_resp.status_code}): {last_resp.text}"
-            )
+            if last_resp is not None:
+                raise RuntimeError(
+                    f"Broker registration failed ({last_resp.status_code}): {last_resp.text}"
+                )
+            raise RuntimeError(f"Broker registration failed: {last_exc}")
 
     async def _transfer_with_broker(
         self,
@@ -186,14 +222,32 @@ class TunnelManager:
     ) -> TunnelRegistration:
         endpoint = f"{self.broker_url}/api/transfer/{code}"
         headers = {"Authorization": f"Bearer {old_revoke_token}"}
+        max_attempts = len(BROKER_RETRY_DELAYS_SEC) + 1
         async with httpx.AsyncClient(timeout=10.0) as client:
             last_resp: httpx.Response | None = None
-            for attempt in range(4):
-                resp = await client.post(
-                    endpoint,
-                    headers=headers,
-                    json={"tunnelUrl": tunnel_url},
-                )
+            last_exc: Exception | None = None
+            for attempt in range(max_attempts):
+                try:
+                    resp = await client.post(
+                        endpoint,
+                        headers=headers,
+                        json={"tunnelUrl": tunnel_url},
+                    )
+                except httpx.RequestError as exc:
+                    last_exc = exc
+                    if attempt < len(BROKER_RETRY_DELAYS_SEC):
+                        delay = BROKER_RETRY_DELAYS_SEC[attempt]
+                        logger.info(
+                            "Broker transfer request error (%s); retrying (%d/%d) in %.1fs...",
+                            exc,
+                            attempt + 1,
+                            max_attempts,
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    break
+
                 if resp.status_code < 400:
                     data = resp.json()
                     return TunnelRegistration(
@@ -203,15 +257,24 @@ class TunnelManager:
                         expires_in_sec=int(data.get("expiresInSec", 7200)),
                     )
                 last_resp = resp
-                if resp.status_code in (502, 503) and attempt < 3:
-                    await asyncio.sleep(1.5)
+                if _is_retryable_broker_error(resp) and attempt < len(BROKER_RETRY_DELAYS_SEC):
+                    delay = BROKER_RETRY_DELAYS_SEC[attempt]
+                    logger.info(
+                        "Tunnel still propagating on Cloudflare edge (HTTP %d, attempt %d/%d); retrying in %.1fs...",
+                        resp.status_code,
+                        attempt + 1,
+                        max_attempts,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
                     continue
                 break
             await self.stop(revoke=False)
-            assert last_resp is not None
-            raise RuntimeError(
-                f"Broker room transfer failed ({last_resp.status_code}): {last_resp.text}"
-            )
+            if last_resp is not None:
+                raise RuntimeError(
+                    f"Broker room transfer failed ({last_resp.status_code}): {last_resp.text}"
+                )
+            raise RuntimeError(f"Broker room transfer failed: {last_exc}")
 
     async def _heartbeat_loop(self) -> None:
         while self.registration is not None:
