@@ -182,17 +182,43 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
   const hasSyncedLyrics = Boolean(parsedLyrics && parsedLyrics.length > 0);
   const hasPlainLyrics = !hasSyncedLyrics && plainLines.length > 0;
 
-  // Bind parsed lyrics & Liquid Glass theme to <braccato-lyrics>
+  const computeTimeSec = (): number => {
+    const np = nowPlayingRef.current;
+    let posMs = np.positionMs;
+    if (np.isPlaying && np.durationMs > 0) {
+      const anchorMs = np.receivedAt ?? np.updatedAt;
+      const elapsed = Math.max(0, Date.now() - anchorMs);
+      posMs = Math.min(np.durationMs, np.positionMs + elapsed);
+    }
+    return Math.max(0, (posMs - offsetMsRef.current) / 1000);
+  };
+
+  // Bind parsed lyrics & Apple Music theme to <braccato-lyrics> and immediately seek to live clock
   useEffect(() => {
     const el = lyricsElementRef.current;
     if (!el) return;
     if (el.theme !== BRACCATO_THEME) {
       el.theme = BRACCATO_THEME;
     }
+    let postLoadRaf: number | null = null;
     if (parsedLyrics !== prevLyricsRef.current) {
       prevLyricsRef.current = parsedLyrics;
       el.lyrics = parsedLyrics;
+      if (parsedLyrics && parsedLyrics.length > 0) {
+        const snapToLive = () => {
+          const target = lyricsElementRef.current;
+          if (!target) return;
+          target.currentTime = computeTimeSec();
+          target.playing = nowPlayingRef.current.isPlaying;
+        };
+        snapToLive();
+        // Re-apply once after Braccato completes initial WebGL layout for the new track
+        postLoadRaf = window.requestAnimationFrame(snapToLive);
+      }
     }
+    return () => {
+      if (postLoadRaf !== null) window.cancelAnimationFrame(postLoadRaf);
+    };
   }, [parsedLyrics]);
 
   // O(1) interpolated playback clock (~25Hz rAF while playing, paused when hidden)
@@ -201,16 +227,6 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
 
     let rafId: number | null = null;
     let lastTimeSec = -1;
-
-    const computeTimeSec = (): number => {
-      const np = nowPlayingRef.current;
-      let posMs = np.positionMs;
-      if (np.isPlaying && np.durationMs > 0) {
-        const elapsed = Math.max(0, Date.now() - np.updatedAt);
-        posMs = Math.min(np.durationMs, np.positionMs + elapsed);
-      }
-      return Math.max(0, (posMs - offsetMsRef.current) / 1000);
-    };
 
     const syncNow = () => {
       const el = lyricsElementRef.current;
@@ -285,10 +301,12 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
     };
   }, [
     hasSyncedLyrics,
+    parsedLyrics,
     nowPlaying.isPlaying,
     nowPlaying.positionMs,
     nowPlaying.durationMs,
     nowPlaying.updatedAt,
+    nowPlaying.receivedAt,
     offsetMs,
   ]);
 

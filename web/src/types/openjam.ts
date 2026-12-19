@@ -89,6 +89,7 @@ export interface NowPlaying {
   volumePercent: number;
   skipVotes: string[];
   updatedAt: number;
+  receivedAt?: number;
 }
 
 export interface Device {

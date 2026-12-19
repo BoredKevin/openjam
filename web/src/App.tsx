@@ -34,6 +34,7 @@ import {
 import type {
   ConnectionStatus,
   Member,
+  NowPlaying,
   Permissions,
   QueueItem,
   QueuePayload,
@@ -41,6 +42,10 @@ import type {
   StoredSession,
   TrackResult,
 } from "./types/openjam";
+
+function stampNowPlaying(np: NowPlaying): NowPlaying {
+  return { ...np, receivedAt: Date.now() };
+}
 
 function normalizeQueueSegments(items: QueueItem[]): QueueItem[] {
   const locked = items.filter((i) => i.status === "locked" || i.status === "dispatched");
@@ -251,7 +256,7 @@ export function App() {
       .getSnapshot()
       .then((snap) => {
         if (cancelled) return;
-        setSnapshot((prev) => prev ?? snap);
+        setSnapshot((prev) => prev ?? { ...snap, nowPlaying: stampNowPlaying(snap.nowPlaying) });
       })
       .catch((err) => {
         if (cancelled) return;
@@ -266,7 +271,7 @@ export function App() {
         if (!cancelled) void handleAuthExpired(session);
       },
       onSnapshot: (snap) => {
-        setSnapshot(snap);
+        setSnapshot({ ...snap, nowPlaying: stampNowPlaying(snap.nowPlaying) });
         const self = snap.members[session.memberId];
         if (self && self.role !== session.role) {
           const updated = { ...session, role: self.role };
@@ -275,7 +280,7 @@ export function App() {
         }
       },
       onNowPlaying: (np) =>
-        setSnapshot((prev) => (prev ? { ...prev, nowPlaying: np } : prev)),
+        setSnapshot((prev) => (prev ? { ...prev, nowPlaying: stampNowPlaying(np) } : prev)),
       onLyricsUpdated: (lyrics) =>
         setSnapshot((prev) => (prev ? { ...prev, lyrics } : prev)),
       onQueueUpdated: applyQueuePayload,
@@ -482,21 +487,28 @@ export function App() {
         if (!prev) return prev;
         const np = prev.nowPlaying;
         let nextNp = np;
+        const anchorMs = np.receivedAt ?? np.updatedAt;
         if (action === "play") {
-          nextNp = { ...np, isPlaying: true, updatedAt: now };
+          nextNp = { ...np, isPlaying: true, updatedAt: now, receivedAt: now };
         } else if (action === "pause") {
-          const elapsed = np.isPlaying ? Math.max(0, now - np.updatedAt) : 0;
+          const elapsed = np.isPlaying ? Math.max(0, now - anchorMs) : 0;
           const pausedPos =
             np.durationMs > 0 ? Math.min(np.durationMs, np.positionMs + elapsed) : np.positionMs;
-          nextNp = { ...np, isPlaying: false, positionMs: pausedPos, updatedAt: now };
+          nextNp = {
+            ...np,
+            isPlaying: false,
+            positionMs: pausedPos,
+            updatedAt: now,
+            receivedAt: now,
+          };
         } else if (action === "seek" && payload?.positionMs !== undefined) {
-          nextNp = { ...np, positionMs: payload.positionMs, updatedAt: now };
+          nextNp = { ...np, positionMs: payload.positionMs, updatedAt: now, receivedAt: now };
         } else if (action === "volume" && payload?.volumePercent !== undefined) {
           nextNp = { ...np, volumePercent: payload.volumePercent };
         } else if (action === "next") {
           nextNp = { ...np, skipVotes: [] };
         } else if (action === "prev") {
-          nextNp = { ...np, positionMs: 0, updatedAt: now };
+          nextNp = { ...np, positionMs: 0, updatedAt: now, receivedAt: now };
         }
         return { ...prev, nowPlaying: nextNp };
       });
@@ -504,7 +516,7 @@ export function App() {
       try {
         const res = await clientRef.current.playbackAction(action, payload);
         if (res.nowPlaying) {
-          setSnapshot((prev) => (prev ? { ...prev, nowPlaying: res.nowPlaying } : prev));
+          setSnapshot((prev) => (prev ? { ...prev, nowPlaying: stampNowPlaying(res.nowPlaying) } : prev));
         }
       } catch (err) {
         if (prevNowPlaying) {
