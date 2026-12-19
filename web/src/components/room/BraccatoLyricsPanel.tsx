@@ -63,12 +63,13 @@ blyrics-line-scroll-timing-function = cubic-bezier(0.25, 1, 0.5, 1);
   font-family: var(--blyrics-font-family);
   --blyrics-font-size: clamp(1.25rem, 2.2vw, 1.7rem);
   font-size: var(--blyrics-font-size);
-  --blyrics-line-height: 1.38;
+  --blyrics-line-height: 1.35;
   --blyrics-font-weight: 700;
   --blyrics-text-color: #ffffff;
   --blyrics-active-opacity: 1;
   --blyrics-inactive-opacity: 0.34;
-  --blyrics-padding: 1.75rem 1.25rem 4rem;
+  --blyrics-padding: 0.5rem 0;
+  padding: 1.25rem 0.75rem 3.5rem;
   --blyrics-animate-word-wobble: 0;
   --blyrics-blur-amount: 0px;
   --blyrics-background-blur: 0px;
@@ -94,6 +95,8 @@ blyrics-line-scroll-timing-function = cubic-bezier(0.25, 1, 0.5, 1);
 
 .blyrics--line {
   font-size: var(--blyrics-font-size) !important;
+  padding-block: 0.45rem !important;
+  margin-block: 0 !important;
   contain: layout style;
   will-change: transform, opacity;
 }
@@ -188,7 +191,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
         const elapsed = Math.max(0, Date.now() - np.updatedAt);
         posMs = Math.min(np.durationMs, np.positionMs + elapsed);
       }
-      return Math.max(0, (posMs + offsetMsRef.current) / 1000);
+      return Math.max(0, (posMs - offsetMsRef.current) / 1000);
     };
 
     const syncNow = () => {
@@ -280,7 +283,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
       if (!isPrivilegedRef.current || !onSeekRef.current) return;
       const detail = (event as CustomEvent<{ timeS?: number }>).detail;
       if (typeof detail?.timeS === "number") {
-        const targetMs = Math.max(0, Math.round(detail.timeS * 1000 - offsetMsRef.current));
+        const targetMs = Math.max(0, Math.round(detail.timeS * 1000 + offsetMsRef.current));
         onSeekRef.current(targetMs);
       }
     };
