@@ -32,6 +32,7 @@ import {
 } from "./lib/hostClient";
 import type {
   ConnectionStatus,
+  Member,
   Permissions,
   QueueItem,
   QueuePayload,
@@ -39,6 +40,13 @@ import type {
   StoredSession,
   TrackResult,
 } from "./types/openjam";
+
+function normalizeQueueSegments(items: QueueItem[]): QueueItem[] {
+  const locked = items.filter((i) => i.status === "locked" || i.status === "dispatched");
+  const queued = items.filter((i) => i.status === "queued");
+  const pending = items.filter((i) => i.status === "pending_approval");
+  return [...locked, ...queued, ...pending];
+}
 
 export function App() {
   const { t, locale, setLocale } = useT();
@@ -57,11 +65,13 @@ export function App() {
 
   const clientRef = useRef<HostClient | null>(null);
   const snapshotRef = useRef<RoomSnapshot | null>(null);
+  const sessionRef = useRef<StoredSession | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const lastReResolveAtRef = useRef<number>(0);
   const rejoiningRef = useRef<boolean>(false);
 
   snapshotRef.current = snapshot;
+  sessionRef.current = session;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -333,15 +343,46 @@ export function App() {
   const handleEnqueue = useCallback(
     async (track: TrackResult) => {
       if (!clientRef.current) return;
+      const curSnap = snapshotRef.current;
+      const curSession = sessionRef.current;
+      const privileged = curSession?.role === "host" || curSession?.role === "cohost";
+      const optimisticStatus =
+        curSnap?.permissions.requireApproval && !privileged ? "pending_approval" : "queued";
+      const optId = `opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+      const optimisticItem: QueueItem = {
+        id: optId,
+        trackUri: track.trackUri,
+        title: track.title,
+        artist: track.artist,
+        albumArtUrl: track.albumArtUrl,
+        durationMs: track.durationMs,
+        isExplicit: track.isExplicit,
+        addedBy: curSession?.memberId ?? "",
+        status: optimisticStatus,
+        skipVotes: [],
+        source: "openjam",
+        addedAt: Date.now() / 1000,
+      };
+
+      setSnapshot((prev) =>
+        prev
+          ? { ...prev, queue: normalizeQueueSegments([...prev.queue, optimisticItem]) }
+          : prev
+      );
+      showToast(
+        optimisticStatus === "pending_approval"
+          ? t("toastTrackPending")
+          : t("toastTrackQueued")
+      );
+
       try {
         const res = await clientRef.current.addToQueue(track);
         applyQueuePayload(res.queue);
-        showToast(
-          res.item.status === "pending_approval"
-            ? t("toastTrackPending")
-            : t("toastTrackQueued")
-        );
       } catch (err) {
+        setSnapshot((prev) =>
+          prev ? { ...prev, queue: prev.queue.filter((i) => i.id !== optId) } : prev
+        );
         showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
         throw err;
       }
@@ -373,12 +414,41 @@ export function App() {
       payload?: { positionMs?: number; volumePercent?: number }
     ) => {
       if (!clientRef.current) return;
+      const prevNowPlaying = snapshotRef.current?.nowPlaying;
+      const now = Date.now();
+
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const np = prev.nowPlaying;
+        let nextNp = np;
+        if (action === "play") {
+          nextNp = { ...np, isPlaying: true, updatedAt: now };
+        } else if (action === "pause") {
+          const elapsed = np.isPlaying ? Math.max(0, now - np.updatedAt) : 0;
+          const pausedPos =
+            np.durationMs > 0 ? Math.min(np.durationMs, np.positionMs + elapsed) : np.positionMs;
+          nextNp = { ...np, isPlaying: false, positionMs: pausedPos, updatedAt: now };
+        } else if (action === "seek" && payload?.positionMs !== undefined) {
+          nextNp = { ...np, positionMs: payload.positionMs, updatedAt: now };
+        } else if (action === "volume" && payload?.volumePercent !== undefined) {
+          nextNp = { ...np, volumePercent: payload.volumePercent };
+        } else if (action === "next") {
+          nextNp = { ...np, skipVotes: [] };
+        } else if (action === "prev") {
+          nextNp = { ...np, positionMs: 0, updatedAt: now };
+        }
+        return { ...prev, nowPlaying: nextNp };
+      });
+
       try {
         const res = await clientRef.current.playbackAction(action, payload);
         if (res.nowPlaying) {
           setSnapshot((prev) => (prev ? { ...prev, nowPlaying: res.nowPlaying } : prev));
         }
       } catch (err) {
+        if (prevNowPlaying) {
+          setSnapshot((prev) => (prev ? { ...prev, nowPlaying: prevNowPlaying } : prev));
+        }
         showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
       }
     },
@@ -387,22 +457,53 @@ export function App() {
 
   const handleVoteSkip = useCallback(async () => {
     if (!clientRef.current) return;
+    const prevNowPlaying = snapshotRef.current?.nowPlaying;
+    const myId = sessionRef.current?.memberId;
+
+    if (myId) {
+      setSnapshot((prev) => {
+        if (!prev || prev.nowPlaying.skipVotes.includes(myId)) return prev;
+        return {
+          ...prev,
+          nowPlaying: {
+            ...prev.nowPlaying,
+            skipVotes: [...prev.nowPlaying.skipVotes, myId],
+          },
+        };
+      });
+    }
+
     try {
       const res = await clientRef.current.voteSkip();
       if (res.skipped) showToast(t("toastSkipped"));
     } catch (err) {
+      if (prevNowPlaying) {
+        setSnapshot((prev) => (prev ? { ...prev, nowPlaying: prevNowPlaying } : prev));
+      }
       showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
     }
   }, [showToast, t]);
 
   const handleApprove = useCallback(
     async (itemId: string) => {
-      if (!clientRef.current) return;
+      if (!clientRef.current || itemId.startsWith("opt-")) return;
+      const prevQueue = snapshotRef.current?.queue;
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const updated = prev.queue.map((i) =>
+          i.id === itemId ? { ...i, status: "queued" as const } : i
+        );
+        return { ...prev, queue: normalizeQueueSegments(updated) };
+      });
+      showToast(t("toastTrackApproved"));
+
       try {
         const res = await clientRef.current.approveQueueItem(itemId);
         applyQueuePayload(res.queue);
-        showToast(t("toastTrackApproved"));
       } catch (err) {
+        if (prevQueue) {
+          setSnapshot((prev) => (prev ? { ...prev, queue: prevQueue } : prev));
+        }
         showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
       }
     },
@@ -411,7 +512,7 @@ export function App() {
 
   const handleReject = useCallback(
     async (itemId: string) => {
-      if (!clientRef.current) return;
+      if (!clientRef.current || itemId.startsWith("opt-")) return;
       const prevQueue = snapshotRef.current?.queue;
       setSnapshot((prev) =>
         prev ? { ...prev, queue: prev.queue.filter((i) => i.id !== itemId) } : prev
@@ -431,7 +532,7 @@ export function App() {
 
   const handleRemove = useCallback(
     async (itemId: string) => {
-      if (!clientRef.current) return;
+      if (!clientRef.current || itemId.startsWith("opt-")) return;
       const prevQueue = snapshotRef.current?.queue;
       setSnapshot((prev) =>
         prev ? { ...prev, queue: prev.queue.filter((i) => i.id !== itemId) } : prev
@@ -451,12 +552,29 @@ export function App() {
 
   const handlePlayNext = useCallback(
     async (itemId: string) => {
-      if (!clientRef.current) return;
+      if (!clientRef.current || itemId.startsWith("opt-")) return;
+      const prevQueue = snapshotRef.current?.queue;
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const locked = prev.queue.filter((i) => i.status === "locked" || i.status === "dispatched");
+        const unlocked = prev.queue.filter((i) => i.status === "queued");
+        const pending = prev.queue.filter((i) => i.status === "pending_approval");
+        const idx = unlocked.findIndex((i) => i.id === itemId);
+        if (idx <= 0) return prev;
+        const nextUnlocked = [...unlocked];
+        const [moved] = nextUnlocked.splice(idx, 1);
+        nextUnlocked.unshift(moved);
+        return { ...prev, queue: [...locked, ...nextUnlocked, ...pending] };
+      });
+      showToast(t("toastTrackMovedNext"));
+
       try {
         const res = await clientRef.current.updateQueueItem(itemId, "play_next");
         applyQueuePayload(res.queue);
-        showToast(t("toastTrackMovedNext"));
       } catch (err) {
+        if (prevQueue) {
+          setSnapshot((prev) => (prev ? { ...prev, queue: prevQueue } : prev));
+        }
         showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
       }
     },
@@ -465,11 +583,30 @@ export function App() {
 
   const handleMove = useCallback(
     async (itemId: string, targetIndex: number) => {
-      if (!clientRef.current) return;
+      if (!clientRef.current || itemId.startsWith("opt-")) return;
+      const prevQueue = snapshotRef.current?.queue;
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const locked = prev.queue.filter((i) => i.status === "locked" || i.status === "dispatched");
+        const unlocked = prev.queue.filter((i) => i.status === "queued");
+        const pending = prev.queue.filter((i) => i.status === "pending_approval");
+        const idx = unlocked.findIndex((i) => i.id === itemId);
+        if (idx < 0) return prev;
+        const clamped = Math.max(0, Math.min(unlocked.length - 1, targetIndex));
+        if (clamped === idx) return prev;
+        const nextUnlocked = [...unlocked];
+        const [moved] = nextUnlocked.splice(idx, 1);
+        nextUnlocked.splice(clamped, 0, moved);
+        return { ...prev, queue: [...locked, ...nextUnlocked, ...pending] };
+      });
+
       try {
         const res = await clientRef.current.updateQueueItem(itemId, "move", targetIndex);
         applyQueuePayload(res.queue);
       } catch (err) {
+        if (prevQueue) {
+          setSnapshot((prev) => (prev ? { ...prev, queue: prevQueue } : prev));
+        }
         showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
       }
     },
@@ -487,10 +624,11 @@ export function App() {
           }
         : prev
     );
+    showToast(t("toastQueueCleared"));
+
     try {
       const res = await clientRef.current.clearQueue(false);
       applyQueuePayload(res.queue);
-      showToast(t("toastQueueCleared"));
     } catch (err) {
       if (prevQueue) {
         setSnapshot((prev) => (prev ? { ...prev, queue: prevQueue } : prev));
@@ -502,11 +640,29 @@ export function App() {
   const handleReorder = useCallback(
     async (orderedIds: string[]) => {
       if (!clientRef.current) return;
+      const prevQueue = snapshotRef.current?.queue;
+      const baseRevision = snapshotRef.current?.queueRevision;
+
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const byId = new Map(prev.queue.map((i) => [i.id, i]));
+        const seen = new Set<string>();
+        const ordered: QueueItem[] = [];
+        for (const id of orderedIds) {
+          const item = byId.get(id);
+          if (item && !seen.has(id)) {
+            ordered.push(item);
+            seen.add(id);
+          }
+        }
+        for (const item of prev.queue) {
+          if (!seen.has(item.id)) ordered.push(item);
+        }
+        return { ...prev, queue: normalizeQueueSegments(ordered) };
+      });
+
       try {
-        const res = await clientRef.current.reorderQueue(
-          orderedIds,
-          snapshotRef.current?.queueRevision
-        );
+        const res = await clientRef.current.reorderQueue(orderedIds, baseRevision);
         applyQueuePayload(res);
       } catch (err) {
         if (err instanceof ApiError && err.status === 409) {
@@ -522,9 +678,14 @@ export function App() {
                   }
                 : prev
             );
+          } else if (prevQueue) {
+            setSnapshot((prev) => (prev ? { ...prev, queue: prevQueue } : prev));
           }
           showToast(t("errQueueConflict"));
         } else {
+          if (prevQueue) {
+            setSnapshot((prev) => (prev ? { ...prev, queue: prevQueue } : prev));
+          }
           showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
         }
         throw err;
@@ -788,8 +949,20 @@ export function App() {
                   const res = await clientRef.current.getDevices();
                   return res.devices;
                 }}
-                onSelectDevice={async (deviceId) => {
+                onSelectDevice={async (deviceId, deviceName) => {
                   if (!clientRef.current) return;
+                  const prevDeviceId = snapshotRef.current?.activeDeviceId ?? null;
+                  const prevDeviceName = snapshotRef.current?.activeDeviceName ?? null;
+                  setSnapshot((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          activeDeviceId: deviceId,
+                          activeDeviceName: deviceName ?? prev.activeDeviceName,
+                        }
+                      : prev
+                  );
+                  showToast(t("toastSpeakerSwitched"));
                   try {
                     const dev = await clientRef.current.selectDevice(deviceId);
                     setSnapshot((prev) =>
@@ -801,41 +974,114 @@ export function App() {
                           }
                         : prev
                     );
-                    showToast(t("toastSpeakerSwitched"));
                   } catch (err) {
+                    setSnapshot((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            activeDeviceId: prevDeviceId,
+                            activeDeviceName: prevDeviceName,
+                          }
+                        : prev
+                    );
                     showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+                    throw err;
                   }
                 }}
                 onUpdatePermissions={async (patch: Partial<Permissions>) => {
                   if (!clientRef.current) return;
+                  const prevPerms = snapshotRef.current?.permissions;
+                  setSnapshot((prev) =>
+                    prev ? { ...prev, permissions: { ...prev.permissions, ...patch } } : prev
+                  );
                   try {
                     const res = await clientRef.current.updatePermissions(patch);
                     setSnapshot((prev) =>
                       prev ? { ...prev, permissions: res.permissions } : prev
                     );
                   } catch (err) {
+                    if (prevPerms) {
+                      setSnapshot((prev) =>
+                        prev ? { ...prev, permissions: prevPerms } : prev
+                      );
+                    }
                     showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
                   }
                 }}
                 onManageMember={async (memberId, action) => {
                   if (!clientRef.current) return;
+                  const prevMembers = snapshotRef.current?.members;
+                  setSnapshot((prev) => {
+                    if (!prev) return prev;
+                    const nextMembers: Record<string, Member> = { ...prev.members };
+                    const target = nextMembers[memberId];
+                    if (target) {
+                      if (action === "promote") {
+                        nextMembers[memberId] = { ...target, role: "cohost" };
+                      } else if (action === "demote") {
+                        nextMembers[memberId] = { ...target, role: "guest" };
+                      } else if (action === "mute") {
+                        nextMembers[memberId] = { ...target, isMuted: true };
+                      } else if (action === "unmute") {
+                        nextMembers[memberId] = { ...target, isMuted: false };
+                      } else if (action === "kick" || action === "ban") {
+                        delete nextMembers[memberId];
+                      }
+                    }
+                    return { ...prev, members: nextMembers };
+                  });
                   try {
                     const res = await clientRef.current.manageMember(memberId, action);
                     setSnapshot((prev) =>
                       prev ? { ...prev, members: res.members } : prev
                     );
                   } catch (err) {
+                    if (prevMembers) {
+                      setSnapshot((prev) =>
+                        prev ? { ...prev, members: prevMembers } : prev
+                      );
+                    }
                     showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
                   }
                 }}
                 onTransferHost={async (targetMemberId) => {
                   if (!clientRef.current) return;
+                  const prevMembers = snapshotRef.current?.members;
+                  const prevSession = sessionRef.current;
+                  setSnapshot((prev) => {
+                    if (!prev) return prev;
+                    const nextMembers: Record<string, Member> = {};
+                    for (const [id, m] of Object.entries(prev.members)) {
+                      if (id === targetMemberId) {
+                        nextMembers[id] = { ...m, role: "host" };
+                      } else if (m.role === "host") {
+                        nextMembers[id] = { ...m, role: "cohost" };
+                      } else {
+                        nextMembers[id] = m;
+                      }
+                    }
+                    return { ...prev, members: nextMembers };
+                  });
+                  if (prevSession && prevSession.memberId !== targetMemberId) {
+                    const demoted: StoredSession = { ...prevSession, role: "cohost" };
+                    saveStoredSession(demoted);
+                    setSession(demoted);
+                  }
                   try {
                     const res = await clientRef.current.transferHost(targetMemberId);
                     setSnapshot((prev) =>
                       prev ? { ...prev, members: res.members } : prev
                     );
                   } catch (err) {
+                    if (prevMembers) {
+                      setSnapshot((prev) =>
+                        prev ? { ...prev, members: prevMembers } : prev
+                      );
+                    }
+                    if (prevSession) {
+                      saveStoredSession(prevSession);
+                      setSession(prevSession);
+                    }
                     showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
                   }
                 }}

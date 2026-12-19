@@ -39,9 +39,10 @@ export function SearchSheet({
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<TrackResult[]>([]);
   const [loading, setLoading] = useState(false);
-  const [addingUri, setAddingUri] = useState<string | null>(null);
+  const [recentlyAddedUri, setRecentlyAddedUri] = useState<string | null>(null);
   const cacheRef = useRef<Map<string, TrackResult[]>>(new Map());
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const recentTimerRef = useRef<number | null>(null);
 
   const isPrivileged = role === "host" || role === "cohost";
   const queueingBlockedReason = !isPrivileged
@@ -113,16 +114,16 @@ export function SearchSheet({
     };
   }, [query, open, onSearch]);
 
-  const handleAdd = async (track: TrackResult) => {
-    if (addingUri === track.trackUri || queueingBlockedReason) return;
-    setAddingUri(track.trackUri);
-    try {
-      await onEnqueue(track);
-    } catch {
-      // toast handled by parent
-    } finally {
-      setAddingUri(null);
+  const handleAdd = (track: TrackResult) => {
+    if (queueingBlockedReason) return;
+    setRecentlyAddedUri(track.trackUri);
+    if (recentTimerRef.current !== null) {
+      window.clearTimeout(recentTimerRef.current);
     }
+    recentTimerRef.current = window.setTimeout(() => setRecentlyAddedUri(null), 900);
+    void onEnqueue(track).catch(() => {
+      setRecentlyAddedUri((cur) => (cur === track.trackUri ? null : cur));
+    });
   };
 
   return (
@@ -205,7 +206,7 @@ export function SearchSheet({
                       const isDuplicateBlocked =
                         !permissions.allowDuplicateTracks &&
                         (Boolean(queueStatus) || isPlayingNow);
-                      const isAdding = addingUri === track.trackUri;
+                      const showAddedFlash = recentlyAddedUri === track.trackUri;
 
                       return (
                         <div
@@ -249,20 +250,17 @@ export function SearchSheet({
                             <button
                               type="button"
                               disabled={
-                                isAdding ||
                                 isDuplicateBlocked ||
                                 Boolean(queueingBlockedReason)
                               }
-                              onClick={() => void handleAdd(track)}
+                              onClick={() => handleAdd(track)}
                               className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition disabled:opacity-65 ${
-                                isDuplicateBlocked
+                                isDuplicateBlocked || showAddedFlash
                                   ? "bg-emerald-500/25 text-emerald-200"
                                   : "bg-white text-neutral-950 hover:bg-white/90"
                               }`}
                             >
-                              {isAdding ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : isDuplicateBlocked ? (
+                              {isDuplicateBlocked || showAddedFlash ? (
                                 <Check className="h-3.5 w-3.5" />
                               ) : (
                                 <Plus className="h-3.5 w-3.5" />
@@ -270,9 +268,10 @@ export function SearchSheet({
                               <span>
                                 {isPlayingNow && isDuplicateBlocked
                                   ? t("currentlyPlaying")
-                                  : queueStatus === "pending_approval" && isDuplicateBlocked
+                                  : queueStatus === "pending_approval" &&
+                                      (isDuplicateBlocked || showAddedFlash)
                                     ? t("requestedForApproval")
-                                    : isDuplicateBlocked
+                                    : isDuplicateBlocked || showAddedFlash
                                       ? t("addedToQueue")
                                       : t("addToQueue")}
                               </span>

@@ -7,7 +7,6 @@ import {
   Check,
   GripVertical,
   ListMusic,
-  Loader2,
   Lock,
   Plus,
   Trash2,
@@ -57,7 +56,7 @@ interface TrackRowContentProps {
   isPrivileged: boolean;
   canReorder: boolean;
   canDelete: boolean;
-  isBusy: boolean;
+  isOptimistic: boolean;
   onDragHandlePointerDown?: (e: React.PointerEvent) => void;
   onApprove: (itemId: string) => void;
   onReject: (itemId: string) => void;
@@ -75,7 +74,7 @@ const TrackRowContent = memo(function TrackRowContent({
   isPrivileged,
   canReorder,
   canDelete,
-  isBusy,
+  isOptimistic,
   onDragHandlePointerDown,
   onApprove,
   onReject,
@@ -85,10 +84,15 @@ const TrackRowContent = memo(function TrackRowContent({
 }: TrackRowContentProps) {
   const { t } = useT();
   const isLocked = item.status === "locked" || item.status === "dispatched";
-  const canPlayNext = isPrivileged && !isPending && !isLocked && indexInUnlocked > 0;
-  const canMoveUp = canReorder && !isPending && !isLocked && indexInUnlocked > 0;
+  const canPlayNext = isPrivileged && !isPending && !isLocked && !isOptimistic && indexInUnlocked > 0;
+  const canMoveUp = canReorder && !isPending && !isLocked && !isOptimistic && indexInUnlocked > 0;
   const canMoveDown =
-    canReorder && !isPending && !isLocked && indexInUnlocked >= 0 && indexInUnlocked < totalUnlocked - 1;
+    canReorder &&
+    !isPending &&
+    !isLocked &&
+    !isOptimistic &&
+    indexInUnlocked >= 0 &&
+    indexInUnlocked < totalUnlocked - 1;
 
   const stopDrag = (e: React.PointerEvent) => {
     e.stopPropagation();
@@ -97,14 +101,15 @@ const TrackRowContent = memo(function TrackRowContent({
   return (
     <div
       className={`flex items-center gap-2.5 rounded-2xl border border-white/[0.09] bg-white/[0.05] p-2.5 transition-colors hover:bg-white/[0.09] ${
-        isBusy ? "opacity-60" : ""
+        isOptimistic ? "opacity-85" : ""
       }`}
     >
       {!isPending && !isLocked && canReorder && (
         <button
           type="button"
           onPointerDown={onDragHandlePointerDown}
-          className="flex h-8 w-6 shrink-0 touch-none cursor-grab items-center justify-center rounded-lg text-white/40 transition-colors hover:bg-white/10 hover:text-white/75 active:cursor-grabbing"
+          disabled={isOptimistic}
+          className="flex h-8 w-6 shrink-0 touch-none cursor-grab items-center justify-center rounded-lg text-white/40 transition-colors hover:bg-white/10 hover:text-white/75 active:cursor-grabbing disabled:opacity-35"
           aria-label="Drag to reorder"
         >
           <GripVertical className="h-4 w-4" />
@@ -150,80 +155,73 @@ const TrackRowContent = memo(function TrackRowContent({
       </div>
 
       <div className="flex shrink-0 items-center gap-0.5" onPointerDown={stopDrag}>
-        {isBusy ? (
-          <div className="flex h-8 w-8 items-center justify-center text-white/55">
-            <Loader2 className="h-4 w-4 animate-spin" />
-          </div>
-        ) : (
+        {isPending && isPrivileged && !isOptimistic && (
           <>
-            {isPending && isPrivileged && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => onApprove(item.id)}
-                  className="flex h-8 w-8 items-center justify-center rounded-full bg-emerald-500/25 text-emerald-200 transition hover:bg-emerald-500/40"
-                  aria-label={t("approve")}
-                  title={t("approve")}
-                >
-                  <Check className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onReject(item.id)}
-                  className="flex h-8 w-8 items-center justify-center rounded-full bg-red-500/20 text-red-200 transition hover:bg-red-500/35"
-                  aria-label={t("reject")}
-                  title={t("reject")}
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </>
-            )}
-            {canMoveUp && (
-              <button
-                type="button"
-                onClick={() => onMove(item.id, indexInUnlocked - 1)}
-                className="flex h-7 w-7 items-center justify-center rounded-full text-white/45 transition hover:bg-white/10 hover:text-white"
-                aria-label={t("moveUp")}
-                title={t("moveUp")}
-              >
-                <ArrowUp className="h-3.5 w-3.5" />
-              </button>
-            )}
-            {canMoveDown && (
-              <button
-                type="button"
-                onClick={() => onMove(item.id, indexInUnlocked + 1)}
-                className="flex h-7 w-7 items-center justify-center rounded-full text-white/45 transition hover:bg-white/10 hover:text-white"
-                aria-label={t("moveDown")}
-                title={t("moveDown")}
-              >
-                <ArrowDown className="h-3.5 w-3.5" />
-              </button>
-            )}
-            {canPlayNext && (
-              <button
-                type="button"
-                onClick={() => onPlayNext(item.id)}
-                className="flex h-8 w-8 items-center justify-center rounded-full text-white/50 transition hover:bg-white/10 hover:text-white"
-                aria-label={t("playNext")}
-                title={t("playNext")}
-              >
-                <ArrowUpToLine className="h-4 w-4" />
-              </button>
-            )}
-            {((!isPending && canDelete) || (isPending && !isPrivileged && canDelete)) && (
-              <button
-                type="button"
-                onClick={() => onRemove(item.id)}
-                className="flex h-8 w-8 items-center justify-center rounded-full text-white/45 transition hover:bg-white/10 hover:text-red-300"
-                aria-label={t("remove")}
-                title={t("remove")}
-              >
-                <Trash2 className="h-4 w-4" />
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => onApprove(item.id)}
+              className="flex h-8 w-8 items-center justify-center rounded-full bg-emerald-500/25 text-emerald-200 transition hover:bg-emerald-500/40"
+              aria-label={t("approve")}
+              title={t("approve")}
+            >
+              <Check className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onReject(item.id)}
+              className="flex h-8 w-8 items-center justify-center rounded-full bg-red-500/20 text-red-200 transition hover:bg-red-500/35"
+              aria-label={t("reject")}
+              title={t("reject")}
+            >
+              <X className="h-4 w-4" />
+            </button>
           </>
         )}
+        {canMoveUp && (
+          <button
+            type="button"
+            onClick={() => onMove(item.id, indexInUnlocked - 1)}
+            className="flex h-7 w-7 items-center justify-center rounded-full text-white/45 transition hover:bg-white/10 hover:text-white"
+            aria-label={t("moveUp")}
+            title={t("moveUp")}
+          >
+            <ArrowUp className="h-3.5 w-3.5" />
+          </button>
+        )}
+        {canMoveDown && (
+          <button
+            type="button"
+            onClick={() => onMove(item.id, indexInUnlocked + 1)}
+            className="flex h-7 w-7 items-center justify-center rounded-full text-white/45 transition hover:bg-white/10 hover:text-white"
+            aria-label={t("moveDown")}
+            title={t("moveDown")}
+          >
+            <ArrowDown className="h-3.5 w-3.5" />
+          </button>
+        )}
+        {canPlayNext && (
+          <button
+            type="button"
+            onClick={() => onPlayNext(item.id)}
+            className="flex h-8 w-8 items-center justify-center rounded-full text-white/50 transition hover:bg-white/10 hover:text-white"
+            aria-label={t("playNext")}
+            title={t("playNext")}
+          >
+            <ArrowUpToLine className="h-4 w-4" />
+          </button>
+        )}
+        {!isOptimistic &&
+          ((!isPending && canDelete) || (isPending && !isPrivileged && canDelete)) && (
+            <button
+              type="button"
+              onClick={() => onRemove(item.id)}
+              className="flex h-8 w-8 items-center justify-center rounded-full text-white/45 transition hover:bg-white/10 hover:text-red-300"
+              aria-label={t("remove")}
+              title={t("remove")}
+            >
+              <Trash2 className="h-4 w-4" />
+            </button>
+          )}
       </div>
     </div>
   );
@@ -276,9 +274,6 @@ export const QueueDrawer = memo(function QueueDrawer({
   const { t } = useT();
   const [tab, setTab] = useState<"up_next" | "pending">("up_next");
   const [confirmingClear, setConfirmingClear] = useState(false);
-  const [clearing, setClearing] = useState(false);
-  const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
-  const [addingAutoplayUri, setAddingAutoplayUri] = useState<string | null>(null);
 
   const isPrivileged = role === "host" || role === "cohost";
   const canReorder = isPrivileged || permissions.allowGuestReorder;
@@ -310,20 +305,6 @@ export const QueueDrawer = memo(function QueueDrawer({
     return () => window.clearTimeout(timer);
   }, [confirmingClear]);
 
-  const runItemAction = async (itemId: string, fn: () => Promise<void>) => {
-    if (busyIds[itemId]) return;
-    setBusyIds((prev) => ({ ...prev, [itemId]: true }));
-    try {
-      await fn();
-    } finally {
-      setBusyIds((prev) => {
-        const next = { ...prev };
-        delete next[itemId];
-        return next;
-      });
-    }
-  };
-
   const handleDragReorder = (nextOrder: QueueItem[]) => {
     isDraggingRef.current = true;
     setLocalUnlocked(nextOrder);
@@ -354,33 +335,23 @@ export const QueueDrawer = memo(function QueueDrawer({
       });
   };
 
-  const handleConfirmClear = async () => {
-    setClearing(true);
+  const handleConfirmClear = () => {
     setConfirmingClear(false);
-    try {
-      await onClearQueue();
-    } finally {
-      setClearing(false);
-    }
+    void onClearQueue();
   };
 
-  const handleAddAutoplay = async (track: AutoplayTrack) => {
-    if (!onEnqueueAutoplay || addingAutoplayUri === track.trackUri) return;
-    setAddingAutoplayUri(track.trackUri);
-    try {
-      await onEnqueueAutoplay({
-        trackUri: track.trackUri,
-        title: track.title || t("unknownTrack"),
-        artist: track.artist || t("unknownArtist"),
-        albumArtUrl: track.albumArtUrl,
-        durationMs: track.durationMs,
-        isExplicit: false,
-      });
-    } catch {
+  const handleAddAutoplay = (track: AutoplayTrack) => {
+    if (!onEnqueueAutoplay) return;
+    void onEnqueueAutoplay({
+      trackUri: track.trackUri,
+      title: track.title || t("unknownTrack"),
+      artist: track.artist || t("unknownArtist"),
+      albumArtUrl: track.albumArtUrl,
+      durationMs: track.durationMs,
+      isExplicit: false,
+    }).catch(() => {
       // toast handled by parent
-    } finally {
-      setAddingAutoplayUri(null);
-    }
+    });
   };
 
   const resolveRowProps = (item: QueueItem, isPending: boolean, indexInUnlocked = -1) => {
@@ -402,12 +373,12 @@ export const QueueDrawer = memo(function QueueDrawer({
       isPrivileged,
       canReorder,
       canDelete,
-      isBusy: Boolean(busyIds[item.id]),
-      onApprove: (id: string) => void runItemAction(id, () => onApprove(id)),
-      onReject: (id: string) => void runItemAction(id, () => onReject(id)),
-      onRemove: (id: string) => void runItemAction(id, () => onRemove(id)),
-      onPlayNext: (id: string) => void runItemAction(id, () => onPlayNext(id)),
-      onMove: (id: string, idx: number) => void runItemAction(id, () => onMove(id, idx)),
+      isOptimistic: item.id.startsWith("opt-"),
+      onApprove: (id: string) => void onApprove(id),
+      onReject: (id: string) => void onReject(id),
+      onRemove: (id: string) => void onRemove(id),
+      onPlayNext: (id: string) => void onPlayNext(id),
+      onMove: (id: string, idx: number) => void onMove(id, idx),
     };
   };
 
@@ -432,8 +403,7 @@ export const QueueDrawer = memo(function QueueDrawer({
               <div className="inline-flex items-center gap-1">
                 <button
                   type="button"
-                  disabled={clearing}
-                  onClick={() => void handleConfirmClear()}
+                  onClick={handleConfirmClear}
                   className="rounded-full bg-red-500/80 px-3 py-1 text-xs font-semibold text-white transition hover:bg-red-500"
                 >
                   {t("confirmClearQueue")}
@@ -449,11 +419,10 @@ export const QueueDrawer = memo(function QueueDrawer({
             ) : (
               <button
                 type="button"
-                disabled={clearing}
                 onClick={() => setConfirmingClear(true)}
                 className="rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-xs font-medium text-white/70 transition hover:bg-red-500/20 hover:text-red-200"
               >
-                {clearing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : t("clearQueue")}
+                {t("clearQueue")}
               </button>
             )
           )}
@@ -547,7 +516,6 @@ export const QueueDrawer = memo(function QueueDrawer({
                   {autoplayPreview.slice(0, 5).map((track, idx) => {
                     const alreadyQueued =
                       !permissions.allowDuplicateTracks && queuedUriSet.has(track.trackUri);
-                    const isAdding = addingAutoplayUri === track.trackUri;
                     return (
                       <div
                         key={`${track.trackUri}-${idx}`}
@@ -581,15 +549,13 @@ export const QueueDrawer = memo(function QueueDrawer({
                         {onEnqueueAutoplay && (isPrivileged || permissions.allowGuestQueue) && (
                           <button
                             type="button"
-                            disabled={alreadyQueued || isAdding}
-                            onClick={() => void handleAddAutoplay(track)}
+                            disabled={alreadyQueued}
+                            onClick={() => handleAddAutoplay(track)}
                             title={t("addFromAutoplay")}
                             aria-label={t("addFromAutoplay")}
                             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/15 bg-white/[0.07] text-white/70 transition hover:bg-white/20 hover:text-white disabled:opacity-40"
                           >
-                            {isAdding ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : alreadyQueued ? (
+                            {alreadyQueued ? (
                               <Check className="h-3.5 w-3.5 text-emerald-300" />
                             ) : (
                               <Plus className="h-3.5 w-3.5" />

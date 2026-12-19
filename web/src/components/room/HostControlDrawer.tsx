@@ -38,7 +38,7 @@ interface HostControlDrawerProps {
   activeDeviceId: string | null;
   onVerifyPin: (pin: string) => Promise<void>;
   onFetchDevices: () => Promise<Device[]>;
-  onSelectDevice: (deviceId: string) => Promise<void>;
+  onSelectDevice: (deviceId: string, deviceName?: string) => Promise<void>;
   onUpdatePermissions: (patch: Partial<Permissions>) => Promise<void>;
   onManageMember: (
     memberId: string,
@@ -107,9 +107,7 @@ export function HostControlDrawer({
   const [verifying, setVerifying] = useState(false);
   const [devices, setDevices] = useState<Device[]>([]);
   const [loadingDevices, setLoadingDevices] = useState(false);
-  const [selectingDeviceId, setSelectingDeviceId] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
-  const [busyMemberId, setBusyMemberId] = useState<string | null>(null);
   const [handoff, setHandoff] = useState<HandoffInitResponse | null>(null);
   const [handoffLoading, setHandoffLoading] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -159,26 +157,12 @@ export function HostControlDrawer({
     }
   };
 
-  const handleSelectSpeaker = async (deviceId: string) => {
-    setSelectingDeviceId(deviceId);
-    try {
-      await onSelectDevice(deviceId);
-    } finally {
-      setSelectingDeviceId(null);
-    }
-  };
-
-  const runMemberAction = async (
-    memberId: string,
-    fn: () => Promise<void>
-  ) => {
-    setBusyMemberId(memberId);
-    setConfirmAction(null);
-    try {
-      await fn();
-    } finally {
-      setBusyMemberId(null);
-    }
+  const handleSelectSpeaker = (deviceId: string, deviceName: string) => {
+    const prevDevices = devices;
+    setDevices((prev) => prev.map((d) => ({ ...d, isActive: d.id === deviceId })));
+    void onSelectDevice(deviceId, deviceName).catch(() => {
+      setDevices(prevDevices);
+    });
   };
 
   const handleGenerateHandoff = async () => {
@@ -301,14 +285,12 @@ export function HostControlDrawer({
                         <div className="space-y-2">
                           {devices.map((dev) => {
                             const selected = dev.id === activeDeviceId || dev.isActive;
-                            const isSwitching = selectingDeviceId === dev.id;
                             return (
                               <button
                                 key={dev.id}
                                 type="button"
-                                disabled={selectingDeviceId !== null}
-                                onClick={() => void handleSelectSpeaker(dev.id)}
-                                className={`flex w-full items-center justify-between rounded-2xl border px-3.5 py-2.5 text-left text-sm transition disabled:opacity-65 ${
+                                onClick={() => handleSelectSpeaker(dev.id, dev.name)}
+                                className={`flex w-full items-center justify-between rounded-2xl border px-3.5 py-2.5 text-left text-sm transition ${
                                   selected
                                     ? "border-emerald-400/40 bg-emerald-500/15 text-white"
                                     : "border-white/10 bg-white/[0.04] text-white/80 hover:bg-white/[0.09]"
@@ -316,15 +298,9 @@ export function HostControlDrawer({
                               >
                                 <span className="flex items-center gap-2.5">
                                   <Speaker className="h-4 w-4 text-emerald-300" />
-                                  <span className="font-medium">
-                                    {isSwitching ? t("switchingSpeaker") : dev.name}
-                                  </span>
+                                  <span className="font-medium">{dev.name}</span>
                                 </span>
-                                {isSwitching ? (
-                                  <Loader2 className="h-4 w-4 animate-spin text-emerald-300" />
-                                ) : (
-                                  selected && <Check className="h-4 w-4 text-emerald-300" />
-                                )}
+                                {selected && <Check className="h-4 w-4 text-emerald-300" />}
                               </button>
                             );
                           })}
@@ -456,7 +432,6 @@ export function HostControlDrawer({
                             m.role !== "host" && (role === "host" || m.role === "guest");
                           const pendingConfirm =
                             confirmAction?.memberId === m.memberId ? confirmAction.type : null;
-                          const isBusy = busyMemberId === m.memberId;
 
                           return (
                             <div
@@ -493,21 +468,16 @@ export function HostControlDrawer({
 
                               {canModerate && (
                                 <div className="flex shrink-0 items-center gap-1">
-                                  {isBusy ? (
-                                    <Loader2 className="h-4 w-4 animate-spin text-white/60" />
-                                  ) : pendingConfirm ? (
+                                  {pendingConfirm ? (
                                     <>
                                       <button
                                         type="button"
                                         onClick={() => {
+                                          setConfirmAction(null);
                                           if (pendingConfirm === "transfer") {
-                                            void runMemberAction(m.memberId, () =>
-                                              onTransferHost(m.memberId)
-                                            );
+                                            void onTransferHost(m.memberId);
                                           } else {
-                                            void runMemberAction(m.memberId, () =>
-                                              onManageMember(m.memberId, pendingConfirm)
-                                            );
+                                            void onManageMember(m.memberId, pendingConfirm);
                                           }
                                         }}
                                         className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition ${
@@ -551,11 +521,9 @@ export function HostControlDrawer({
                                           <button
                                             type="button"
                                             onClick={() =>
-                                              void runMemberAction(m.memberId, () =>
-                                                onManageMember(
-                                                  m.memberId,
-                                                  m.role === "cohost" ? "demote" : "promote"
-                                                )
+                                              void onManageMember(
+                                                m.memberId,
+                                                m.role === "cohost" ? "demote" : "promote"
                                               )
                                             }
                                             className="rounded-full p-1.5 text-white/60 hover:bg-white/10 hover:text-amber-300"
@@ -569,11 +537,9 @@ export function HostControlDrawer({
                                       <button
                                         type="button"
                                         onClick={() =>
-                                          void runMemberAction(m.memberId, () =>
-                                            onManageMember(
-                                              m.memberId,
-                                              m.isMuted ? "unmute" : "mute"
-                                            )
+                                          void onManageMember(
+                                            m.memberId,
+                                            m.isMuted ? "unmute" : "mute"
                                           )
                                         }
                                         className={`rounded-full p-1.5 transition ${

@@ -2,7 +2,6 @@ import { memo, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import {
   FastForward,
-  Loader2,
   Music2,
   Pause,
   Play,
@@ -171,7 +170,6 @@ export const NowPlayingHero = memo(function NowPlayingHero({
   const { t } = useT();
   const isPrivileged = role === "host" || role === "cohost";
   const [volume, setVolume] = useState(nowPlaying.volumePercent);
-  const [pendingAction, setPendingAction] = useState<string | null>(null);
   const volumeDraggingRef = useRef(false);
 
   useEffect(() => {
@@ -180,25 +178,9 @@ export const NowPlayingHero = memo(function NowPlayingHero({
     }
   }, [nowPlaying.volumePercent]);
 
-  const runAction = async (
-    action: "play" | "pause" | "next" | "prev" | "seek" | "volume",
-    payload?: { positionMs?: number; volumePercent?: number }
-  ) => {
-    if (action !== "seek" && action !== "volume") {
-      setPendingAction(action);
-    }
-    try {
-      await onPlaybackAction(action, payload);
-    } finally {
-      if (action !== "seek" && action !== "volume") {
-        setPendingAction(null);
-      }
-    }
-  };
-
   const commitVolume = (targetVol: number) => {
     volumeDraggingRef.current = false;
-    void runAction("volume", { volumePercent: targetVol });
+    void onPlaybackAction("volume", { volumePercent: targetVol });
   };
 
   const hasTrack = Boolean(nowPlaying.trackUri);
@@ -257,36 +239,28 @@ export const NowPlayingHero = memo(function NowPlayingHero({
         isPlaying={nowPlaying.isPlaying}
         updatedAt={nowPlaying.updatedAt}
         disabled={!isPrivileged || !hasTrack}
-        onSeek={(targetMs) => void runAction("seek", { positionMs: targetMs })}
+        onSeek={(targetMs) => void onPlaybackAction("seek", { positionMs: targetMs })}
       />
 
-      {/* Adaptive Transport Controls */}
+      {/* Adaptive Transport Controls (instant optimistic updates, no blocking spinners) */}
       <div className="mt-5 flex items-center justify-center gap-3">
         {isPrivileged ? (
           <>
             <GlassButton
               variant="glass"
               className="h-12 w-12 rounded-full p-0"
-              disabled={pendingAction !== null}
-              onClick={() => void runAction("prev")}
+              onClick={() => void onPlaybackAction("prev")}
               aria-label="Previous"
             >
-              {pendingAction === "prev" ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <SkipBack className="h-5 w-5" />
-              )}
+              <SkipBack className="h-5 w-5" />
             </GlassButton>
             <GlassButton
               variant="primary"
               className="h-14 w-14 rounded-full p-0"
-              disabled={pendingAction !== null}
-              onClick={() => void runAction(nowPlaying.isPlaying ? "pause" : "play")}
+              onClick={() => void onPlaybackAction(nowPlaying.isPlaying ? "pause" : "play")}
               aria-label={nowPlaying.isPlaying ? "Pause" : "Play"}
             >
-              {pendingAction === "play" || pendingAction === "pause" ? (
-                <Loader2 className="h-5 w-5 animate-spin" />
-              ) : nowPlaying.isPlaying ? (
+              {nowPlaying.isPlaying ? (
                 <Pause className="h-6 w-6 fill-current" />
               ) : (
                 <Play className="ml-0.5 h-6 w-6 fill-current" />
@@ -295,29 +269,20 @@ export const NowPlayingHero = memo(function NowPlayingHero({
             <GlassButton
               variant="glass"
               className="h-12 w-12 rounded-full p-0"
-              disabled={pendingAction !== null}
-              onClick={() => void runAction("next")}
+              onClick={() => void onPlaybackAction("next")}
               aria-label="Next"
             >
-              {pendingAction === "next" ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <SkipForward className="h-5 w-5" />
-              )}
+              <SkipForward className="h-5 w-5" />
             </GlassButton>
           </>
         ) : permissions.allowGuestSkip === "anyone" ? (
           <GlassButton
             variant="glass"
-            onClick={() => void runAction("next")}
-            disabled={!hasTrack || pendingAction !== null}
+            onClick={() => void onPlaybackAction("next")}
+            disabled={!hasTrack}
             className="rounded-full px-5"
           >
-            {pendingAction === "next" ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <FastForward className="h-4 w-4" />
-            )}
+            <FastForward className="h-4 w-4" />
             <span>{t("skipNow")}</span>
           </GlassButton>
         ) : permissions.allowGuestSkip === "vote" ? (
