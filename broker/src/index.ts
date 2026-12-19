@@ -2,8 +2,8 @@ const TUNNEL_URL_REGEX = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/;
 const CODE_REGEX = /^\d{6}$/;
 const ROOM_TTL_SEC = 7200;
 const REGISTER_WINDOW_SEC = 600;
-const REGISTER_MAX_PER_WINDOW = 5;
-const HANDSHAKE_TIMEOUT_MS = 2000;
+const REGISTER_MAX_PER_WINDOW = 15;
+const HANDSHAKE_TIMEOUT_MS = 4000;
 const MAX_CODE_ATTEMPTS = 4; // initial attempt + 3 retries
 
 interface RoomRecord {
@@ -90,16 +90,15 @@ function extractBearerToken(request: Request): string | null {
   return match ? match[1] : null;
 }
 
-async function checkRegisterKvQuota(env: Env, ip: string): Promise<boolean> {
-  // Enforce the 10-minute (600s) window in KV since Workers Rate Limiting binding supports 10s/60s periods.
-  const rlKey = `rl:reg:${ip}`;
-  const raw = await env.ROOMS_KV.get(rlKey);
-  const count = raw ? parseInt(raw, 10) || 0 : 0;
-  if (count >= REGISTER_MAX_PER_WINDOW) {
-    return false;
-  }
-  await env.ROOMS_KV.put(rlKey, String(count + 1), { expirationTtl: REGISTER_WINDOW_SEC });
-  return true;
+async function getRegisterKvCount(env: Env, ip: string): Promise<number> {
+  const raw = await env.ROOMS_KV.get(`rl:reg:${ip}`);
+  return raw ? parseInt(raw, 10) || 0 : 0;
+}
+
+async function incrementRegisterKvQuota(env: Env, ip: string, currentCount: number): Promise<void> {
+  await env.ROOMS_KV.put(`rl:reg:${ip}`, String(currentCount + 1), {
+    expirationTtl: REGISTER_WINDOW_SEC,
+  });
 }
 
 async function verifyTunnelHealth(tunnelUrl: string): Promise<boolean> {
@@ -161,9 +160,9 @@ async function handleRegister(request: Request, env: Env): Promise<Response> {
   });
   if (!burstAllowed) {
     return jsonResponse(
-      { error: "Rate limit exceeded (max 5 registrations per 10 minutes)" },
+      { error: "Rate limit exceeded (max 15 registration attempts per minute)" },
       429,
-      { "Retry-After": String(REGISTER_WINDOW_SEC) }
+      { "Retry-After": "60" }
     );
   }
 
@@ -182,10 +181,10 @@ async function handleRegister(request: Request, env: Env): Promise<Response> {
     );
   }
 
-  const kvQuotaAllowed = await checkRegisterKvQuota(env, ip);
-  if (!kvQuotaAllowed) {
+  const kvCount = await getRegisterKvCount(env, ip);
+  if (kvCount >= REGISTER_MAX_PER_WINDOW) {
     return jsonResponse(
-      { error: "Rate limit exceeded (max 5 registrations per 10 minutes)" },
+      { error: `Rate limit exceeded (max ${REGISTER_MAX_PER_WINDOW} registrations per 10 minutes)` },
       429,
       { "Retry-After": String(REGISTER_WINDOW_SEC) }
     );
@@ -220,6 +219,7 @@ async function handleRegister(request: Request, env: Env): Promise<Response> {
   await env.ROOMS_KV.put(`room:${code}`, JSON.stringify(record), {
     expirationTtl: ROOM_TTL_SEC,
   });
+  await incrementRegisterKvQuota(env, ip, kvCount);
 
   console.log(JSON.stringify({ event: "room_registered", code }));
   return jsonResponse({ code, revokeToken, expiresInSec: ROOM_TTL_SEC }, 201);
@@ -230,7 +230,7 @@ async function handleResolve(code: string, request: Request, env: Env): Promise<
   const { success } = await env.RESOLVE_RATE_LIMITER.limit({ key: `resolve:${ip}` });
   if (!success) {
     return jsonResponse(
-      { error: "Rate limit exceeded (max 20 resolves per minute)" },
+      { error: "Rate limit exceeded (max 60 resolves per minute)" },
       429,
       { "Retry-After": "60" }
     );
