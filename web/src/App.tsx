@@ -50,7 +50,27 @@ function normalizeQueueSegments(items: QueueItem[]): QueueItem[] {
 
 export function App() {
   const { t, locale, setLocale } = useT();
-  const [session, setSession] = useState<StoredSession | null>(() => loadStoredSession());
+  const [session, setSession] = useState<StoredSession | null>(() => {
+    const stored = loadStoredSession();
+    if (!stored) return null;
+    const link = parseHashDeepLink();
+    const switchingCode = Boolean(link.code && link.code !== stored.code);
+    const switchingTunnel = Boolean(link.tunnelUrl && link.tunnelUrl !== stored.tunnelUrl);
+    if (switchingCode || switchingTunnel) {
+      if (stored.displayName) {
+        try {
+          if (!localStorage.getItem("openjam_display_name")) {
+            localStorage.setItem("openjam_display_name", stored.displayName);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      clearStoredSession();
+      return null;
+    }
+    return stored;
+  });
   const [initialCode, setInitialCode] = useState<string>("");
   const [joining, setJoining] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
@@ -141,42 +161,77 @@ export function App() {
     window.history.replaceState(null, "", "/");
   }, [showToast, t]);
 
-  // Handle URL hash deep links (#c=482915, #h=<slug>, or #local=<port>)
+  // Handle URL hash deep links (#c=482915, #h=<slug>, or #local=<port>) on load and hashchange.
+  // Clicking a link to a different room automatically leaves the previous room and joins the new one.
+  const joinByCodeRef = useRef<(code: string, displayName: string) => Promise<void>>(
+    async () => {}
+  );
+
   useEffect(() => {
-    const link = parseHashDeepLink();
-    if (link.code) {
-      setInitialCode(link.code);
-    } else if (link.tunnelUrl && !session) {
-      const savedName = (() => {
+    const applyDeepLink = () => {
+      const link = parseHashDeepLink();
+      const cur = sessionRef.current;
+
+      const getSavedDisplayName = (): string => {
+        if (cur?.displayName?.trim()) return cur.displayName.trim();
         try {
-          return localStorage.getItem("openjam_display_name") || t("unknownGuest");
+          return localStorage.getItem("openjam_display_name")?.trim() || "";
         } catch {
-          return t("unknownGuest");
+          return "";
         }
-      })();
-      void (async () => {
-        setJoining(true);
-        try {
-          const client = new HostClient(link.tunnelUrl!);
-          const joined = await client.join(savedName);
-          const next: StoredSession = {
-            code: null,
-            tunnelUrl: link.tunnelUrl!,
-            memberId: joined.memberId,
-            displayName: savedName,
-            role: joined.role,
-            token: joined.token,
-          };
-          saveStoredSession(next);
-          setSession(next);
-        } catch {
-          setJoinError(t("errConnectionFailed"));
-        } finally {
-          setJoining(false);
+      };
+
+      if (link.code) {
+        if (cur && cur.code === link.code) return;
+        const savedName = getSavedDisplayName();
+        if (cur) {
+          clearStoredSession();
+          setSession(null);
+          setSnapshot(null);
+          setConnStatus("connecting");
         }
-      })();
-    }
-  }, []);
+        setInitialCode(link.code);
+        if (savedName) {
+          void joinByCodeRef.current(link.code, savedName);
+        }
+      } else if (link.tunnelUrl) {
+        if (cur && cur.tunnelUrl === link.tunnelUrl) return;
+        const savedName = getSavedDisplayName() || t("unknownGuest");
+        if (cur) {
+          clearStoredSession();
+          setSession(null);
+          setSnapshot(null);
+          setConnStatus("connecting");
+        }
+        void (async () => {
+          setJoining(true);
+          setJoinError(null);
+          try {
+            const client = new HostClient(link.tunnelUrl!);
+            const joined = await client.join(savedName);
+            const next: StoredSession = {
+              code: null,
+              tunnelUrl: link.tunnelUrl!,
+              memberId: joined.memberId,
+              displayName: savedName,
+              role: joined.role,
+              token: joined.token,
+            };
+            saveStoredSession(next);
+            setSession(next);
+          } catch {
+            setJoinError(t("errConnectionFailed"));
+          } finally {
+            setJoining(false);
+          }
+        })();
+      }
+    };
+
+    applyDeepLink();
+    window.addEventListener("hashchange", applyDeepLink);
+    return () => window.removeEventListener("hashchange", applyDeepLink);
+  }, [t]);
 
   // Subscribe to WS/SSE when a session is active
   useEffect(() => {
@@ -334,6 +389,8 @@ export function App() {
       setJoining(false);
     }
   };
+
+  joinByCodeRef.current = handleJoinByCode;
 
   const handleSearch = useCallback(async (q: string, signal?: AbortSignal) => {
     if (!clientRef.current) return [];
