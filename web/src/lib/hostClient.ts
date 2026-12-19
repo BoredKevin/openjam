@@ -96,23 +96,39 @@ export async function resolveRoomCode(code: string): Promise<string> {
 
 export function loadStoredSession(): StoredSession | null {
   try {
-    const raw = sessionStorage.getItem(SESSION_KEY);
+    const raw =
+      localStorage.getItem(SESSION_KEY) ?? sessionStorage.getItem(SESSION_KEY);
     if (!raw) return null;
-    return JSON.parse(raw) as StoredSession;
+    const parsed = JSON.parse(raw) as StoredSession;
+    if (!parsed?.tunnelUrl || !parsed?.token || !parsed?.memberId) {
+      return null;
+    }
+    return parsed;
   } catch {
     return null;
   }
 }
 
 export function saveStoredSession(session: StoredSession): void {
+  const serialized = JSON.stringify(session);
   try {
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    localStorage.setItem(SESSION_KEY, serialized);
+  } catch {
+    // ignore
+  }
+  try {
+    sessionStorage.setItem(SESSION_KEY, serialized);
   } catch {
     // ignore
   }
 }
 
 export function clearStoredSession(): void {
+  try {
+    localStorage.removeItem(SESSION_KEY);
+  } catch {
+    // ignore
+  }
   try {
     sessionStorage.removeItem(SESSION_KEY);
   } catch {
@@ -129,6 +145,7 @@ export interface SSEHandlers {
   onDeviceUpdated: (device: DevicePayload) => void;
   onHostTransferred?: (payload: HostTransferredPayload) => void;
   onHostMigrated?: (payload: HostMigratedPayload) => void;
+  onAuthExpired?: () => void;
   onStatusChange: (status: ConnectionStatus) => void;
 }
 
@@ -262,24 +279,28 @@ export class HostClient {
     return this.request("/api/host/handoff/init", { method: "POST" });
   }
 
-  async search(query: string): Promise<TrackResult[]> {
+  async search(query: string, signal?: AbortSignal): Promise<TrackResult[]> {
     const encoded = encodeURIComponent(query);
     const data = await this.request<{ tracks: TrackResult[] }>(
       `/api/search?q=${encoded}`,
-      { method: "GET" },
+      { method: "GET", signal },
       true
     );
     return data.tracks;
   }
 
-  async addToQueue(track: TrackResult): Promise<{ item: QueueItem; revision: number }> {
+  async addToQueue(
+    track: TrackResult
+  ): Promise<{ item: QueueItem; revision: number; queue?: QueuePayload }> {
     return this.request("/api/queue", {
       method: "POST",
       body: JSON.stringify(track),
     });
   }
 
-  async approveQueueItem(itemId: string): Promise<{ item: QueueItem; revision: number }> {
+  async approveQueueItem(
+    itemId: string
+  ): Promise<{ item: QueueItem; revision: number; queue?: QueuePayload }> {
     return this.request(`/api/queue/${encodeURIComponent(itemId)}/approve`, {
       method: "POST",
     });
@@ -289,7 +310,7 @@ export class HostClient {
     itemId: string,
     action: "move" | "play_next" | "approve" | "reject",
     targetIndex?: number
-  ): Promise<{ item?: QueueItem; ok?: boolean; revision: number }> {
+  ): Promise<{ item?: QueueItem; ok?: boolean; revision: number; queue?: QueuePayload }> {
     return this.request(`/api/queue/${encodeURIComponent(itemId)}`, {
       method: "PATCH",
       body: JSON.stringify(
@@ -298,13 +319,17 @@ export class HostClient {
     });
   }
 
-  async removeQueueItem(itemId: string): Promise<{ ok: boolean; revision: number }> {
+  async removeQueueItem(
+    itemId: string
+  ): Promise<{ ok: boolean; revision: number; queue?: QueuePayload }> {
     return this.request(`/api/queue/${encodeURIComponent(itemId)}`, {
       method: "DELETE",
     });
   }
 
-  async clearQueue(includePending = false): Promise<{ ok: boolean; removed: number; revision: number }> {
+  async clearQueue(
+    includePending = false
+  ): Promise<{ ok: boolean; removed: number; revision: number; queue?: QueuePayload }> {
     return this.request(`/api/queue?includePending=${includePending ? "true" : "false"}`, {
       method: "DELETE",
     });
@@ -494,9 +519,14 @@ export class HostClient {
         ws?.close();
       };
 
-      ws.onclose = () => {
+      ws.onclose = (evt: CloseEvent) => {
         ws = null;
         if (closed) return;
+        if (evt.code === 4401) {
+          closed = true;
+          handlers.onAuthExpired?.();
+          return;
+        }
         if (!opened) {
           wsFailures += 1;
           if (wsFailures >= 2) {
