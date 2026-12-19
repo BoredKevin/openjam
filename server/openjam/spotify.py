@@ -23,6 +23,8 @@ MAX_AUTOPLAY_PREVIEW_ITEMS = 10
 MAX_TRACK_META_CACHE = 500
 JIT_DISPATCH_WINDOW_MS = 15_000
 STALE_LOCK_RECOVERY_SEC = 45.0
+FALLBACK_REFRESH_INTERVAL_SEC = 30.0
+MAX_REFRESH_BACKOFF_SEC = 120.0
 
 
 def _extract_attr(obj: Any, *keys: str, default: Any = None) -> Any:
@@ -577,7 +579,15 @@ class SpotifyService:
             if value is None:
                 raise ValueError("volumePercent is required for volume")
             clamped = max(0, min(100, int(value)))
-            await self.player.volume(clamped)
+            try:
+                await self.player.volume(clamped)
+            except Exception as exc:
+                msg = str(exc)
+                if "400" in msg or "403" in msg or "404" in msg:
+                    raise ValueError(
+                        "Active speaker does not support remote volume control"
+                    ) from exc
+                raise
             self.state.nowPlaying.volumePercent = clamped
             self.state.nowPlaying.touch()
         else:
@@ -737,25 +747,52 @@ class SpotifyService:
                 await self.on_now_playing_change(np.to_dict())
 
     async def _state_loop(self) -> None:
-        """Poll SpotAPI Connect player state every 2 seconds or on dealer state_update."""
+        """Process dealer-pushed state immediately and run low-frequency fallback refresh + 2s JIT ticks."""
+        last_refresh_at = 0.0
+        refresh_backoff = FALLBACK_REFRESH_INTERVAL_SEC
+
         while True:
+            woken_by_event = self._refresh_event.is_set()
             self._refresh_event.clear()
             if self.player is not None:
-                pstate = None
-                try:
-                    pstate = await self.player.refresh()
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    logger.warning("Player refresh failed (%s); using cached state", exc, exc_info=logger.isEnabledFor(logging.DEBUG))
-                if pstate is None:
-                    pstate = getattr(self.player, "state", None)
+                pstate = getattr(self.player, "state", None)
+                now_mono = time.monotonic()
+                needs_http_refresh = (
+                    pstate is None
+                    or (not woken_by_event and (now_mono - last_refresh_at) >= refresh_backoff)
+                )
+                if needs_http_refresh:
+                    last_refresh_at = now_mono
+                    try:
+                        refreshed = await self.player.refresh()
+                        if refreshed is not None:
+                            pstate = refreshed
+                        refresh_backoff = FALLBACK_REFRESH_INTERVAL_SEC
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        if "429" in str(exc):
+                            refresh_backoff = min(MAX_REFRESH_BACKOFF_SEC, refresh_backoff * 2)
+                            logger.debug(
+                                "Spotify Connect refresh rate-limited (429); backing off %.0fs and using dealer state",
+                                refresh_backoff,
+                            )
+                        else:
+                            logger.warning(
+                                "Player refresh failed (%s); using cached state",
+                                exc,
+                                exc_info=logger.isEnabledFor(logging.DEBUG),
+                            )
                 if pstate is not None:
                     try:
                         await self._process_player_state(pstate)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        logger.warning("Player state processing error: %s", exc, exc_info=logger.isEnabledFor(logging.DEBUG))
+                        logger.warning(
+                            "Player state processing error: %s",
+                            exc,
+                            exc_info=logger.isEnabledFor(logging.DEBUG),
+                        )
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._refresh_event.wait(), timeout=2.0)

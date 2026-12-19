@@ -746,6 +746,12 @@ def create_app(
                 await spotify_svc.playback_action(action, value=value)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except Exception as exc:
+                logger.warning("Spotify playback action '%s' failed: %s", action, exc)
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Spotify Connect rejected that playback command",
+                ) from exc
         else:
             if action == "play":
                 room_state.nowPlaying.isPlaying = True
@@ -780,7 +786,14 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Spotify Connect player is not connected",
             )
-        await spotify_svc.select_device(device_id)
+        try:
+            await spotify_svc.select_device(device_id)
+        except Exception as exc:
+            logger.warning("Spotify select_device '%s' failed: %s", device_id, exc)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Could not switch to that Spotify speaker",
+            ) from exc
         device_payload = {
             "activeDeviceId": room_state.activeDeviceId,
             "activeDeviceName": room_state.activeDeviceName,
