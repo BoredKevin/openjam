@@ -191,6 +191,8 @@ class SpotifyService:
         self._track_meta_cache: dict[str, dict[str, Any]] = {}
         self._refresh_event = asyncio.Event()
         self._state_lock = asyncio.Lock()
+        self._last_pstate_ref: Any = None
+        self._last_pstate_sampled_ms: int = 0
 
     async def connect(self, *, interactive: bool = True) -> bool:
         """Authenticate with SpotAPI and start the Connect player + polling loop."""
@@ -600,6 +602,21 @@ class SpotifyService:
 
     async def _process_player_state(self, pstate: Any, *, now_ms: int | None = None) -> None:
         """Compare polled player state against expected interpolated state and run JIT feeder."""
+        sampled_at_ms = int(time.time() * 1000) if now_ms is None else now_ms
+        raw_ts = getattr(pstate, "timestamp", None)
+        if raw_ts is None:
+            raw_ts = getattr(pstate, "position_as_of", None)
+        pos_anchor_ms = sampled_at_ms
+        if isinstance(raw_ts, (int, float)) and raw_ts > 1_000_000_000_000:
+            ts_int = int(raw_ts)
+            if abs(sampled_at_ms - ts_int) <= 60_000:
+                pos_anchor_ms = ts_int
+        elif pstate is self._last_pstate_ref and self._last_pstate_sampled_ms > 0:
+            pos_anchor_ms = self._last_pstate_sampled_ms
+        if pstate is not self._last_pstate_ref:
+            self._last_pstate_ref = pstate
+            self._last_pstate_sampled_ms = pos_anchor_ms
+
         track = getattr(pstate, "track", None)
         raw_uri = getattr(track, "uri", None) if track else None
         track_uri = str(raw_uri) if raw_uri else None
@@ -661,6 +678,13 @@ class SpotifyService:
 
             np = self.state.nowPlaying
             current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+            # Compensate for Spotify dealer transit time and Catalogue metadata lookup latency
+            # so positionMs reflects actual live playback at current_ms.
+            if is_playing and now_ms is None:
+                drift_ms = max(0, current_ms - pos_anchor_ms)
+                position_ms = position_ms + drift_ms
+                if duration_ms > 0:
+                    position_ms = min(duration_ms, position_ms)
             elapsed_ms = max(0, current_ms - np.updatedAt) if np.isPlaying else 0
             expected_pos = np.positionMs + elapsed_ms
 
@@ -790,7 +814,13 @@ class SpotifyService:
                             )
                 if pstate is not None:
                     try:
-                        await self._process_player_state(pstate)
+                        if woken_by_event or needs_http_refresh or pstate is not self._last_pstate_ref:
+                            await self._process_player_state(pstate)
+                        else:
+                            # Idle 2s tick with unchanged cached pstate: only run JIT feeder
+                            # without overwriting np.positionMs from a frozen snapshot.
+                            async with self._state_lock:
+                                await self.maybe_dispatch_next(force=False)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
