@@ -47,58 +47,76 @@ const BRACCATO_THEME = `
 /*
 blyrics-letter-wave = false;
 blyrics-hide-credits = true;
-blyrics-target-scroll-pos-ratio = 0.38;
-blyrics-long-word-threshold = 2000;
+blyrics-target-scroll-pos-ratio = 0.36;
+blyrics-long-word-threshold = 1500;
 blyrics-swipe-lead-ratio = 0.08;
-blyrics-swipe-duration-ratio = 1.35;
-blyrics-line-scroll-duration = 420ms;
-blyrics-line-scroll-above-duration = 420ms;
-blyrics-line-scroll-below-duration = 420ms;
-blyrics-line-scroll-active-duration = 420ms;
-blyrics-line-scroll-timing-function = cubic-bezier(0.25, 1, 0.5, 1);
+blyrics-swipe-duration-ratio = 1.45;
+blyrics-line-scroll-duration = calc(560ms + log(var(--blyrics-line-scroll-abs-relative-index) + 2, 2.71828) * 65ms + (var(--blyrics-line-scroll-abs-relative-index) + 1) * 16ms);
+blyrics-line-scroll-above-duration = calc(520ms + min(var(--blyrics-line-scroll-abs-relative-index), 6) * 18ms);
+blyrics-line-scroll-below-duration = calc(580ms + log(var(--blyrics-line-scroll-abs-relative-index) + 2, 2.71828) * 65ms + (var(--blyrics-line-scroll-abs-relative-index) + 1) * 16ms);
+blyrics-line-scroll-active-duration = 540ms;
+blyrics-line-scroll-timing-function = cubic-bezier(0.22, 1, 0.36, 1);
 */
 
 .blyrics-container {
   --blyrics-font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   font-family: var(--blyrics-font-family);
-  --blyrics-font-size: clamp(1.25rem, 2.2vw, 1.7rem);
+  --blyrics-font-size: clamp(1.45rem, 2.35vw, 1.95rem);
   font-size: var(--blyrics-font-size);
-  --blyrics-line-height: 1.35;
-  --blyrics-font-weight: 700;
+  --blyrics-line-height: 1.24;
+  --blyrics-font-weight: 800;
   --blyrics-text-color: #ffffff;
   --blyrics-active-opacity: 1;
-  --blyrics-inactive-opacity: 0.34;
-  --blyrics-padding: 0.5rem 0;
+  --blyrics-inactive-opacity: 0.45;
+  --blyrics-glow-color: color(display-p3 1 1 1 / 0.42);
+  --blyrics-highlight-glow-radius-from: 0.65rem;
+  --blyrics-padding: 0.85rem 0;
   padding: 1.25rem 0.75rem 3.5rem;
-  --blyrics-animate-word-wobble: 0;
-  --blyrics-blur-amount: 0px;
-  --blyrics-background-blur: 0px;
-  --blyrics-animate-highlight-glow: 0;
-  --blyrics-animate-highlight-swipe: 1;
-  --blyrics-animate-line-scale: 0;
-  --blyrics-animate-scroll: 1;
-  --blyrics-lyric-scroll-timing-function: cubic-bezier(0.25, 1, 0.5, 1);
-  --blyrics-line-scroll-duration: 420ms;
-  --blyrics-line-scroll-above-duration: 420ms;
-  --blyrics-line-scroll-below-duration: 420ms;
-  --blyrics-line-scroll-active-duration: 420ms;
-  --blyrics-scale: 1;
+
+  /* Smooth Apple Music edge fade */
+  --blyrics-fade-top: 14%;
+  --blyrics-fade-bottom: 16%;
+
+  /* Past lines fade darker & softer than upcoming lines */
+  --blyrics-line-opacity-before: 1 0.32 0.18 0.10;
+  --blyrics-line-opacity-after: 1 0.62 0.48 0.36;
+  --blyrics-line-blur-before: 0 1.25px 2.5px 3.5px;
+  --blyrics-line-blur-after: 0 0.5px 1.25px 2.25px;
+  --blyrics-line-scale: 1 0.96 0.94;
+  --blyrics-line-opacity-browsing: 0.78;
+  --blyrics-scale: 0.96;
   --blyrics-active-scale: 1;
-  text-shadow: none;
+  --blyrics-scale-transition-duration: 0.24s;
+
+  /* Apple Music word sweep, glow, gentle lift, and 3-dot instrumental breaks */
+  --blyrics-animate-line-scale: 1;
+  --blyrics-animate-highlight-swipe: 1;
+  --blyrics-animate-highlight-glow: 1;
+  --blyrics-animate-word-wobble: 1;
+  --blyrics-animate-scroll: 1;
+  --blyrics-lyric-scroll-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  --blyrics-instrumental-icon: dots;
+  --blyrics-instrumental-pulse-scale: 1.08;
+  --blyrics-instrumental-idle-opacity: 0.35;
 }
 
 .blyrics--line,
 .blyrics--word,
 .blyrics-word-highlight {
   font-family: var(--blyrics-font-family) !important;
+  letter-spacing: -0.02em;
 }
 
 .blyrics--line {
   font-size: var(--blyrics-font-size) !important;
-  padding-block: 0.45rem !important;
+  padding-block: 0.85rem !important;
   margin-block: 0 !important;
   contain: layout style;
   will-change: transform, opacity;
+}
+
+.blyrics--word {
+  --blyrics-word-rest-transform: translateY(1.5px);
 }
 `;
 
