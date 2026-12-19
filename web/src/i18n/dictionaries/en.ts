@@ -132,6 +132,20 @@ export const en = {
   toastHostTransferred: "Host role transferred",
   toastHostMigrated: "Switched seamlessly to new host",
   toastSpeakerSwitched: "Switched active speaker",
+  lyricsTab: "Lyrics",
+  lyricsLoading: "Finding synced lyrics...",
+  lyricsNotFound: "No lyrics available",
+  lyricsNotFoundHint: "This track may be instrumental or not yet indexed.",
+  lyricsError: "Could not load lyrics right now",
+  lyricsProvidedBy: "Lyrics provided by",
+  lyricsSyncWord: "Word Sync",
+  lyricsSyncLine: "Synced",
+  lyricsUnsyncedNotice: "Plain lyrics (not time-synced)",
+  lyricsTapToSeek: "Tap a line to seek",
+  lyricsOffsetHint: "Adjust lyrics timing on this device",
+  lyricsOffsetEarlier: "Shift lyrics earlier",
+  lyricsOffsetLater: "Shift lyrics later",
+  lyricsOffsetReset: "Reset timing offset",
 } as const;
 
 export type TranslationKey = keyof typeof en;

@@ -5,6 +5,7 @@ import type {
   HandoffInitResponse,
   HostMigratedPayload,
   HostTransferredPayload,
+  LyricsState,
   Member,
   NowPlaying,
   Permissions,
@@ -139,6 +140,7 @@ export function clearStoredSession(): void {
 export interface SSEHandlers {
   onSnapshot: (snapshot: RoomSnapshot) => void;
   onNowPlaying: (np: NowPlaying) => void;
+  onLyricsUpdated?: (lyrics: LyricsState) => void;
   onQueueUpdated: (payload: QueuePayload) => void;
   onPermissionsUpdated: (perms: Permissions) => void;
   onMembersUpdated: (members: Record<string, Member>) => void;
@@ -221,6 +223,14 @@ export class HostClient {
   async getSnapshot(): Promise<RoomSnapshot> {
     return this.request<RoomSnapshot>(
       "/api/snapshot",
+      { method: "GET", cache: "no-store" },
+      true
+    );
+  }
+
+  async getLyrics(): Promise<LyricsState> {
+    return this.request<LyricsState>(
+      "/api/lyrics",
       { method: "GET", cache: "no-store" },
       true
     );
@@ -411,6 +421,9 @@ export class HostClient {
         case "now_playing":
           handlers.onNowPlaying(data as NowPlaying);
           break;
+        case "lyrics_updated":
+          handlers.onLyricsUpdated?.(data as LyricsState);
+          break;
         case "queue_updated":
           handlers.onQueueUpdated(normalizeQueueEvent(data));
           break;
@@ -466,6 +479,7 @@ export class HostClient {
 
       bindJson<RoomSnapshot>("snapshot", handlers.onSnapshot);
       bindJson<NowPlaying>("now_playing", handlers.onNowPlaying);
+      bindJson<LyricsState>("lyrics_updated", (d) => handlers.onLyricsUpdated?.(d));
       bindJson<unknown>("queue_updated", (raw) =>
         handlers.onQueueUpdated(normalizeQueueEvent(raw))
       );

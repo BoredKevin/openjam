@@ -114,6 +114,22 @@ export interface TrackResult {
   isExplicit: boolean;
 }
 
+export type LyricsFormat = "ttml" | "lrc" | "plain";
+export type LyricsSyncType = "word" | "line" | "none";
+export type LyricsStatus = "idle" | "loading" | "ready" | "not_found" | "error";
+
+export interface LyricsState {
+  trackUri: string | null;
+  status: LyricsStatus;
+  data: string | null;
+  format: LyricsFormat | null;
+  syncType: LyricsSyncType;
+  sourceLabel: string | null;
+  sourceUrl: string | null;
+  isrc: string | null;
+  updatedAt: number;
+}
+
 export interface RoomSnapshot {
   roomName: string;
   roomCode: string | null;
@@ -121,6 +137,7 @@ export interface RoomSnapshot {
   activeDeviceId: string | null;
   activeDeviceName: string | null;
   nowPlaying: NowPlaying;
+  lyrics?: LyricsState;
   permissions: Permissions;
   members: Record<string, Member>;
   queue: QueueItem[];

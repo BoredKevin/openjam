@@ -14,6 +14,7 @@ import {
 import { AmbientBackdrop } from "./components/glass/AmbientBackdrop";
 import { GlassButton } from "./components/glass/GlassCard";
 import { NumericCodePad } from "./components/join/NumericCodePad";
+import { BraccatoLyricsPanel } from "./components/room/BraccatoLyricsPanel";
 import { HostControlDrawer } from "./components/room/HostControlDrawer";
 import { NowPlayingHero } from "./components/room/NowPlayingHero";
 import { QrShareModal } from "./components/room/QrShareModal";
@@ -77,7 +78,8 @@ export function App() {
 
   const [snapshot, setSnapshot] = useState<RoomSnapshot | null>(null);
   const [connStatus, setConnStatus] = useState<ConnectionStatus>("connecting");
-  const [mobileView, setMobileView] = useState<"player" | "queue">("player");
+  const [mobileView, setMobileView] = useState<"player" | "lyrics" | "queue">("player");
+  const [desktopRightView, setDesktopRightView] = useState<"queue" | "lyrics">("queue");
   const [searchOpen, setSearchOpen] = useState(false);
   const [hostDrawerOpen, setHostDrawerOpen] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
@@ -274,6 +276,8 @@ export function App() {
       },
       onNowPlaying: (np) =>
         setSnapshot((prev) => (prev ? { ...prev, nowPlaying: np } : prev)),
+      onLyricsUpdated: (lyrics) =>
+        setSnapshot((prev) => (prev ? { ...prev, lyrics } : prev)),
       onQueueUpdated: applyQueuePayload,
       onPermissionsUpdated: (permissions) =>
         setSnapshot((prev) => (prev ? { ...prev, permissions } : prev)),
@@ -892,7 +896,7 @@ export function App() {
 
           {/* Mobile Segmented Switcher (< lg) */}
           {snapshot && (
-            <div className="mb-4 grid grid-cols-2 gap-1 rounded-full border border-white/15 bg-white/[0.07] p-1 text-xs backdrop-blur-md lg:hidden">
+            <div className="mb-4 grid grid-cols-3 gap-1 rounded-full border border-white/15 bg-white/[0.07] p-1 text-xs backdrop-blur-md lg:hidden">
               <button
                 type="button"
                 onClick={() => setMobileView("player")}
@@ -903,6 +907,17 @@ export function App() {
                 }`}
               >
                 {t("nowPlaying")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setMobileView("lyrics")}
+                className={`rounded-full py-2 font-semibold transition ${
+                  mobileView === "lyrics"
+                    ? "bg-white text-neutral-950"
+                    : "text-white/65 hover:text-white"
+                }`}
+              >
+                {t("lyricsTab")}
               </button>
               <button
                 type="button"
@@ -937,24 +952,77 @@ export function App() {
               </div>
 
               <div
-                className={`${mobileView === "queue" ? "block" : "hidden"} lg:col-span-7 lg:block`}
+                className={`${
+                  mobileView === "queue" || mobileView === "lyrics" ? "block" : "hidden"
+                } lg:col-span-7 lg:block`}
               >
-                <QueueDrawer
-                  queue={snapshot.queue}
-                  autoplayPreview={snapshot.autoplayPreview ?? []}
-                  members={snapshot.members}
-                  permissions={snapshot.permissions}
-                  role={session.role}
-                  memberId={session.memberId}
-                  onApprove={handleApprove}
-                  onReject={handleReject}
-                  onRemove={handleRemove}
-                  onPlayNext={handlePlayNext}
-                  onMove={handleMove}
-                  onClearQueue={handleClearQueue}
-                  onReorder={handleReorder}
-                  onEnqueueAutoplay={handleEnqueue}
-                />
+                {/* Desktop Right-Column View Switcher (>= lg) */}
+                <div className="mb-3 hidden grid-cols-2 gap-1 rounded-full border border-white/15 bg-white/[0.07] p-1 text-xs backdrop-blur-md lg:grid">
+                  <button
+                    type="button"
+                    onClick={() => setDesktopRightView("queue")}
+                    className={`tabular-nums rounded-full py-1.5 font-semibold transition ${
+                      desktopRightView === "queue"
+                        ? "bg-white text-neutral-950"
+                        : "text-white/65 hover:text-white"
+                    }`}
+                  >
+                    {t("upNext")} ({upNextCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDesktopRightView("lyrics")}
+                    className={`rounded-full py-1.5 font-semibold transition ${
+                      desktopRightView === "lyrics"
+                        ? "bg-white text-neutral-950"
+                        : "text-white/65 hover:text-white"
+                    }`}
+                  >
+                    {t("lyricsTab")}
+                  </button>
+                </div>
+
+                <div
+                  className={`${mobileView === "queue" ? "block" : "hidden"} ${
+                    desktopRightView === "queue" ? "lg:block" : "lg:hidden"
+                  }`}
+                >
+                  <QueueDrawer
+                    queue={snapshot.queue}
+                    autoplayPreview={snapshot.autoplayPreview ?? []}
+                    members={snapshot.members}
+                    permissions={snapshot.permissions}
+                    role={session.role}
+                    memberId={session.memberId}
+                    onApprove={handleApprove}
+                    onReject={handleReject}
+                    onRemove={handleRemove}
+                    onPlayNext={handlePlayNext}
+                    onMove={handleMove}
+                    onClearQueue={handleClearQueue}
+                    onReorder={handleReorder}
+                    onEnqueueAutoplay={handleEnqueue}
+                  />
+                </div>
+
+                <div
+                  className={`${mobileView === "lyrics" ? "block" : "hidden"} ${
+                    desktopRightView === "lyrics" ? "lg:block" : "lg:hidden"
+                  }`}
+                >
+                  <BraccatoLyricsPanel
+                    nowPlaying={snapshot.nowPlaying}
+                    lyrics={snapshot.lyrics ?? null}
+                    role={session.role}
+                    onSeek={
+                      isPrivileged
+                        ? (positionMs) => {
+                            void handlePlaybackAction("seek", { positionMs });
+                          }
+                        : undefined
+                    }
+                  />
+                </div>
               </div>
             </main>
           ) : (

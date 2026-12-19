@@ -10,6 +10,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@braccato/core": "^1.16.6",
+    "@braccato/parsers": "^0.3.2",
     "framer-motion": "^11.11.17",
     "lucide-react": "^0.460.0",
     "qrcode.react": "^4.1.0",
