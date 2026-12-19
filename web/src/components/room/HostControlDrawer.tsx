@@ -6,6 +6,7 @@ import {
   Check,
   Copy,
   Crown,
+  Loader2,
   Lock,
   Minus,
   Plus,
@@ -78,6 +79,11 @@ function ToggleRow({
   );
 }
 
+type ConfirmAction = {
+  memberId: string;
+  type: "transfer" | "kick" | "ban";
+} | null;
+
 export function HostControlDrawer({
   open,
   onClose,
@@ -101,7 +107,9 @@ export function HostControlDrawer({
   const [verifying, setVerifying] = useState(false);
   const [devices, setDevices] = useState<Device[]>([]);
   const [loadingDevices, setLoadingDevices] = useState(false);
-  const [confirmTransferId, setConfirmTransferId] = useState<string | null>(null);
+  const [selectingDeviceId, setSelectingDeviceId] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
+  const [busyMemberId, setBusyMemberId] = useState<string | null>(null);
   const [handoff, setHandoff] = useState<HandoffInitResponse | null>(null);
   const [handoffLoading, setHandoffLoading] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -117,11 +125,20 @@ export function HostControlDrawer({
   };
 
   useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
+  useEffect(() => {
     if (open && isPrivileged) {
       void loadDevices();
     }
     if (!open) {
-      setConfirmTransferId(null);
+      setConfirmAction(null);
       setCopiedCmd(false);
     }
   }, [open, isPrivileged]);
@@ -139,6 +156,28 @@ export function HostControlDrawer({
       setPinError(status === 429 ? t("pinLockedOut") : t("invalidPin"));
     } finally {
       setVerifying(false);
+    }
+  };
+
+  const handleSelectSpeaker = async (deviceId: string) => {
+    setSelectingDeviceId(deviceId);
+    try {
+      await onSelectDevice(deviceId);
+    } finally {
+      setSelectingDeviceId(null);
+    }
+  };
+
+  const runMemberAction = async (
+    memberId: string,
+    fn: () => Promise<void>
+  ) => {
+    setBusyMemberId(memberId);
+    setConfirmAction(null);
+    try {
+      await fn();
+    } finally {
+      setBusyMemberId(null);
     }
   };
 
@@ -173,14 +212,14 @@ export function HostControlDrawer({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-3 backdrop-blur-md sm:items-center sm:p-6"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-3 backdrop-blur-sm sm:items-center sm:p-6"
           onClick={onClose}
         >
           <motion.div
-            initial={{ opacity: 0, y: 28, scale: 0.98 }}
+            initial={{ opacity: 0, y: 24, scale: 0.98 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 20, scale: 0.98 }}
-            transition={{ type: "spring", stiffness: 320, damping: 30 }}
+            exit={{ opacity: 0, y: 18, scale: 0.98 }}
+            transition={{ type: "spring", stiffness: 340, damping: 30 }}
             className="w-full max-w-lg"
             onClick={(e) => e.stopPropagation()}
           >
@@ -231,7 +270,8 @@ export function HostControlDrawer({
                       disabled={verifying || pin.trim().length < 4}
                       className="w-full"
                     >
-                      {t("unlockButton")}
+                      {verifying && <Loader2 className="h-4 w-4 animate-spin" />}
+                      <span>{t("unlockButton")}</span>
                     </GlassButton>
                   </form>
                 ) : (
@@ -261,12 +301,14 @@ export function HostControlDrawer({
                         <div className="space-y-2">
                           {devices.map((dev) => {
                             const selected = dev.id === activeDeviceId || dev.isActive;
+                            const isSwitching = selectingDeviceId === dev.id;
                             return (
                               <button
                                 key={dev.id}
                                 type="button"
-                                onClick={() => void onSelectDevice(dev.id)}
-                                className={`flex w-full items-center justify-between rounded-2xl border px-3.5 py-2.5 text-left text-sm transition ${
+                                disabled={selectingDeviceId !== null}
+                                onClick={() => void handleSelectSpeaker(dev.id)}
+                                className={`flex w-full items-center justify-between rounded-2xl border px-3.5 py-2.5 text-left text-sm transition disabled:opacity-65 ${
                                   selected
                                     ? "border-emerald-400/40 bg-emerald-500/15 text-white"
                                     : "border-white/10 bg-white/[0.04] text-white/80 hover:bg-white/[0.09]"
@@ -274,9 +316,15 @@ export function HostControlDrawer({
                               >
                                 <span className="flex items-center gap-2.5">
                                   <Speaker className="h-4 w-4 text-emerald-300" />
-                                  <span className="font-medium">{dev.name}</span>
+                                  <span className="font-medium">
+                                    {isSwitching ? t("switchingSpeaker") : dev.name}
+                                  </span>
                                 </span>
-                                {selected && <Check className="h-4 w-4 text-emerald-300" />}
+                                {isSwitching ? (
+                                  <Loader2 className="h-4 w-4 animate-spin text-emerald-300" />
+                                ) : (
+                                  selected && <Check className="h-4 w-4 text-emerald-300" />
+                                )}
                               </button>
                             );
                           })}
@@ -406,7 +454,9 @@ export function HostControlDrawer({
                         {memberList.map((m) => {
                           const canModerate =
                             m.role !== "host" && (role === "host" || m.role === "guest");
-                          const confirmingTransfer = confirmTransferId === m.memberId;
+                          const pendingConfirm =
+                            confirmAction?.memberId === m.memberId ? confirmAction.type : null;
+                          const isBusy = busyMemberId === m.memberId;
 
                           return (
                             <div
@@ -442,82 +492,134 @@ export function HostControlDrawer({
                               </div>
 
                               {canModerate && (
-                                <div className="flex items-center gap-1">
-                                  {role === "host" && (
+                                <div className="flex shrink-0 items-center gap-1">
+                                  {isBusy ? (
+                                    <Loader2 className="h-4 w-4 animate-spin text-white/60" />
+                                  ) : pendingConfirm ? (
                                     <>
-                                      {confirmingTransfer ? (
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            setConfirmTransferId(null);
-                                            void onTransferHost(m.memberId);
-                                          }}
-                                          className="rounded-full bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-neutral-950 transition hover:bg-amber-300"
-                                        >
-                                          {t("confirmTransferHost")}
-                                        </button>
-                                      ) : (
-                                        <button
-                                          type="button"
-                                          onClick={() => setConfirmTransferId(m.memberId)}
-                                          className="rounded-full p-1.5 text-white/60 hover:bg-amber-500/20 hover:text-amber-300"
-                                          title={t("transferHost")}
-                                        >
-                                          <Crown className="h-4 w-4" />
-                                        </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          if (pendingConfirm === "transfer") {
+                                            void runMemberAction(m.memberId, () =>
+                                              onTransferHost(m.memberId)
+                                            );
+                                          } else {
+                                            void runMemberAction(m.memberId, () =>
+                                              onManageMember(m.memberId, pendingConfirm)
+                                            );
+                                          }
+                                        }}
+                                        className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition ${
+                                          pendingConfirm === "transfer"
+                                            ? "bg-amber-400 text-neutral-950 hover:bg-amber-300"
+                                            : "bg-red-500 text-white hover:bg-red-400"
+                                        }`}
+                                      >
+                                        {pendingConfirm === "transfer"
+                                          ? t("confirmTransferHost")
+                                          : pendingConfirm === "kick"
+                                            ? t("confirmKick")
+                                            : t("confirmBan")}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmAction(null)}
+                                        className="rounded-full px-2 py-1 text-[11px] text-white/65 hover:bg-white/10 hover:text-white"
+                                      >
+                                        {t("cancel")}
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <>
+                                      {role === "host" && (
+                                        <>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setConfirmAction({
+                                                memberId: m.memberId,
+                                                type: "transfer",
+                                              })
+                                            }
+                                            className="rounded-full p-1.5 text-white/60 hover:bg-amber-500/20 hover:text-amber-300"
+                                            title={t("transferHost")}
+                                            aria-label={t("transferHost")}
+                                          >
+                                            <Crown className="h-4 w-4" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              void runMemberAction(m.memberId, () =>
+                                                onManageMember(
+                                                  m.memberId,
+                                                  m.role === "cohost" ? "demote" : "promote"
+                                                )
+                                              )
+                                            }
+                                            className="rounded-full p-1.5 text-white/60 hover:bg-white/10 hover:text-amber-300"
+                                            title={m.role === "cohost" ? t("demote") : t("promote")}
+                                            aria-label={m.role === "cohost" ? t("demote") : t("promote")}
+                                          >
+                                            <Shield className="h-4 w-4" />
+                                          </button>
+                                        </>
                                       )}
                                       <button
                                         type="button"
                                         onClick={() =>
-                                          void onManageMember(
-                                            m.memberId,
-                                            m.role === "cohost" ? "demote" : "promote"
+                                          void runMemberAction(m.memberId, () =>
+                                            onManageMember(
+                                              m.memberId,
+                                              m.isMuted ? "unmute" : "mute"
+                                            )
                                           )
                                         }
-                                        className="rounded-full p-1.5 text-white/60 hover:bg-white/10 hover:text-amber-300"
-                                        title={m.role === "cohost" ? t("demote") : t("promote")}
+                                        className={`rounded-full p-1.5 transition ${
+                                          m.isMuted
+                                            ? "bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
+                                            : "text-white/60 hover:bg-white/10 hover:text-amber-200"
+                                        }`}
+                                        title={m.isMuted ? t("unmute") : t("mute")}
+                                        aria-label={m.isMuted ? t("unmute") : t("mute")}
                                       >
-                                        <Shield className="h-4 w-4" />
+                                        {m.isMuted ? (
+                                          <Volume2 className="h-4 w-4" />
+                                        ) : (
+                                          <VolumeX className="h-4 w-4" />
+                                        )}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setConfirmAction({
+                                            memberId: m.memberId,
+                                            type: "kick",
+                                          })
+                                        }
+                                        className="rounded-full p-1.5 text-white/60 hover:bg-white/10 hover:text-white"
+                                        title={t("kick")}
+                                        aria-label={t("kick")}
+                                      >
+                                        <UserMinus className="h-4 w-4" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setConfirmAction({
+                                            memberId: m.memberId,
+                                            type: "ban",
+                                          })
+                                        }
+                                        className="rounded-full p-1.5 text-white/60 hover:bg-red-500/20 hover:text-red-300"
+                                        title={t("ban")}
+                                        aria-label={t("ban")}
+                                      >
+                                        <Ban className="h-4 w-4" />
                                       </button>
                                     </>
                                   )}
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      void onManageMember(
-                                        m.memberId,
-                                        m.isMuted ? "unmute" : "mute"
-                                      )
-                                    }
-                                    className={`rounded-full p-1.5 transition ${
-                                      m.isMuted
-                                        ? "bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
-                                        : "text-white/60 hover:bg-white/10 hover:text-amber-200"
-                                    }`}
-                                    title={m.isMuted ? t("unmute") : t("mute")}
-                                  >
-                                    {m.isMuted ? (
-                                      <Volume2 className="h-4 w-4" />
-                                    ) : (
-                                      <VolumeX className="h-4 w-4" />
-                                    )}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => void onManageMember(m.memberId, "kick")}
-                                    className="rounded-full p-1.5 text-white/60 hover:bg-white/10 hover:text-white"
-                                    title={t("kick")}
-                                  >
-                                    <UserMinus className="h-4 w-4" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => void onManageMember(m.memberId, "ban")}
-                                    className="rounded-full p-1.5 text-white/60 hover:bg-red-500/20 hover:text-red-300"
-                                    title={t("ban")}
-                                  >
-                                    <Ban className="h-4 w-4" />
-                                  </button>
                                 </div>
                               )}
                             </div>

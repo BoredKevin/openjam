@@ -11,6 +11,12 @@ interface NumericCodePadProps {
   onJoin: (code: string, displayName: string) => void;
 }
 
+function extractRoomCode(raw: string): string {
+  const hashMatch = raw.match(/#c=(\d{6})/);
+  if (hashMatch) return hashMatch[1];
+  return raw.replace(/\D/g, "").slice(0, 6);
+}
+
 export function NumericCodePad({
   initialCode = "",
   loading,
@@ -36,13 +42,24 @@ export function NumericCodePad({
     const clean = initialCode.replace(/\D/g, "").slice(0, 6);
     if (clean.length === 6) {
       setDigits(clean.split(""));
+    } else {
+      inputRefs.current[0]?.focus();
     }
   }, [initialCode]);
+
+  useEffect(() => {
+    if (!showHostGuide) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowHostGuide(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showHostGuide]);
 
   const codeValue = digits.join("");
 
   const handleDigitChange = (index: number, raw: string) => {
-    const cleaned = raw.replace(/\D/g, "");
+    const cleaned = extractRoomCode(raw);
     if (!cleaned) {
       const next = [...digits];
       next[index] = "";
@@ -52,11 +69,12 @@ export function NumericCodePad({
 
     if (cleaned.length > 1) {
       const next = [...digits];
-      for (let i = 0; i < cleaned.length && index + i < 6; i++) {
-        next[index + i] = cleaned[i];
+      const start = cleaned.length === 6 ? 0 : index;
+      for (let i = 0; i < cleaned.length && start + i < 6; i++) {
+        next[start + i] = cleaned[i];
       }
       setDigits(next);
-      const targetIdx = Math.min(5, index + cleaned.length);
+      const targetIdx = Math.min(5, start + cleaned.length);
       inputRefs.current[targetIdx]?.focus();
       return;
     }
@@ -69,9 +87,24 @@ export function NumericCodePad({
     }
   };
 
+  const handlePaste = (index: number, e: React.ClipboardEvent<HTMLInputElement>) => {
+    const pasted = e.clipboardData.getData("text");
+    const cleaned = extractRoomCode(pasted);
+    if (cleaned.length > 1) {
+      e.preventDefault();
+      handleDigitChange(index, cleaned);
+    }
+  };
+
   const handleKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Backspace" && !digits[index] && index > 0) {
       inputRefs.current[index - 1]?.focus();
+    } else if (e.key === "ArrowLeft" && index > 0) {
+      e.preventDefault();
+      inputRefs.current[index - 1]?.focus();
+    } else if (e.key === "ArrowRight" && index < 5) {
+      e.preventDefault();
+      inputRefs.current[index + 1]?.focus();
     }
   };
 
@@ -107,7 +140,7 @@ export function NumericCodePad({
         className="w-full max-w-md"
       >
         <div className="mb-8 text-center">
-          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-white/20 bg-white/10 shadow-glass-sm backdrop-blur-xl">
+          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-white/20 bg-white/10 shadow-glass-sm">
             <Disc3 className="h-7 w-7 text-white" />
           </div>
           <h1 className="text-3xl font-bold tracking-tight text-white">{t("appName")}</h1>
@@ -140,6 +173,7 @@ export function NumericCodePad({
                       maxLength={6}
                       value={digit}
                       onChange={(e) => handleDigitChange(idx, e.target.value)}
+                      onPaste={(e) => handlePaste(idx, e)}
                       onKeyDown={(e) => handleKeyDown(idx, e)}
                       aria-label={`${t("roomCodeLabel")} ${idx + 1}`}
                       className="tabular-nums h-14 w-full rounded-2xl border border-white/15 bg-white/[0.07] text-center text-2xl font-semibold text-white outline-none transition-all focus:border-white/45 focus:bg-white/[0.13] focus:ring-2 focus:ring-white/20"
@@ -203,7 +237,7 @@ export function NumericCodePad({
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-md"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
             onClick={() => setShowHostGuide(false)}
           >
             <motion.div
