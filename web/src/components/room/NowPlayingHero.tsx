@@ -109,6 +109,8 @@ const LyricsOffsetControl = memo(function LyricsOffsetControl({
 interface NowPlayingArtworkProps {
   nowPlaying: NowPlaying;
   compact?: boolean;
+  /** When true (short mobile landscape), hides the square album art card so controls fit cleanly. */
+  hideArtwork?: boolean;
   lyricsOffset?: LyricsOffsetProps | null;
 }
 
@@ -120,6 +122,7 @@ interface NowPlayingArtworkProps {
 export const NowPlayingArtwork = memo(function NowPlayingArtwork({
   nowPlaying,
   compact = false,
+  hideArtwork = false,
   lyricsOffset = null,
 }: NowPlayingArtworkProps) {
   const { t } = useT();
@@ -129,31 +132,37 @@ export const NowPlayingArtwork = memo(function NowPlayingArtwork({
 
   return (
     <div className="flex w-full flex-col items-center">
-      {/* Album Art with Apple Music play/pause scale spring */}
-      <motion.div
-        animate={{ scale: hasTrack && nowPlaying.isPlaying ? 1 : 0.92 }}
-        transition={{ type: "spring", stiffness: 260, damping: 26 }}
-        className={`relative aspect-square overflow-hidden rounded-2xl bg-white/[0.08] shadow-[0_24px_60px_rgba(0,0,0,0.45)] ${
-          compact
-            ? "h-[clamp(108px,34dvh,180px)] w-[clamp(108px,34dvh,180px)]"
-            : "w-full max-w-[min(88vw,380px,44dvh)]"
-        }`}
-      >
-        {nowPlaying.albumArtUrl ? (
-          <img
-            src={nowPlaying.albumArtUrl}
-            alt={nowPlaying.title || t("nowPlaying")}
-            className="h-full w-full object-cover"
-          />
-        ) : (
-          <div className="flex h-full w-full items-center justify-center">
-            <Music2 className={compact ? "h-10 w-10 text-white/30" : "h-16 w-16 text-white/30"} />
-          </div>
-        )}
-      </motion.div>
+      {/* Album Art with Apple Music play/pause scale spring (hidden on short mobile landscape) */}
+      {!hideArtwork && (
+        <motion.div
+          animate={{ scale: hasTrack && nowPlaying.isPlaying ? 1 : 0.92 }}
+          transition={{ type: "spring", stiffness: 260, damping: 26 }}
+          className={`relative aspect-square overflow-hidden rounded-2xl bg-white/[0.08] shadow-[0_24px_60px_rgba(0,0,0,0.45)] ${
+            compact
+              ? "h-[clamp(108px,34dvh,180px)] w-[clamp(108px,34dvh,180px)]"
+              : "w-full max-w-[min(88vw,380px,44dvh)]"
+          }`}
+        >
+          {nowPlaying.albumArtUrl ? (
+            <img
+              src={nowPlaying.albumArtUrl}
+              alt={nowPlaying.title || t("nowPlaying")}
+              className="h-full w-full object-cover"
+            />
+          ) : (
+            <div className="flex h-full w-full items-center justify-center">
+              <Music2 className={compact ? "h-10 w-10 text-white/30" : "h-16 w-16 text-white/30"} />
+            </div>
+          )}
+        </motion.div>
+      )}
 
       {/* Marquee Track Title/Artist + Optional Lyrics Offset Pill */}
-      <div className={`flex w-full items-center justify-between gap-3 ${compact ? "mt-3" : "mt-5"}`}>
+      <div
+        className={`flex w-full items-center justify-between gap-3 ${
+          hideArtwork ? "mt-0" : compact ? "mt-3" : "mt-5"
+        }`}
+      >
         <div className="min-w-0 flex-1 text-left">
           <MarqueeText
             text={titleText}
