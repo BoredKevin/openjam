@@ -1,8 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Reorder, useDragControls } from "framer-motion";
+import { motion, Reorder, useDragControls } from "framer-motion";
 import {
-  ArrowDown,
-  ArrowUp,
   ArrowUpToLine,
   Check,
   ListMusic,
@@ -39,7 +37,7 @@ interface QueueDrawerProps {
   onReject: (itemId: string) => Promise<void>;
   onRemove: (itemId: string) => Promise<void>;
   onPlayNext: (itemId: string) => Promise<void>;
-  onMove: (itemId: string, targetIndex: number) => Promise<void>;
+  onMove?: (itemId: string, targetIndex: number) => Promise<void>;
   onClearQueue: () => Promise<void>;
   onReorder: (orderedIds: string[]) => Promise<void>;
 }
@@ -55,7 +53,6 @@ interface TrackRowContentProps {
   item: QueueItem;
   isPending: boolean;
   indexInUnlocked: number;
-  totalUnlocked: number;
   adderName: string;
   isPrivileged: boolean;
   canReorder: boolean;
@@ -66,14 +63,12 @@ interface TrackRowContentProps {
   onReject: (itemId: string) => void;
   onRemove: (itemId: string) => void;
   onPlayNext: (itemId: string) => void;
-  onMove: (itemId: string, targetIndex: number) => void;
 }
 
 const TrackRowContent = memo(function TrackRowContent({
   item,
   isPending,
   indexInUnlocked,
-  totalUnlocked,
   adderName,
   isPrivileged,
   canReorder,
@@ -84,19 +79,10 @@ const TrackRowContent = memo(function TrackRowContent({
   onReject,
   onRemove,
   onPlayNext,
-  onMove,
 }: TrackRowContentProps) {
   const { t } = useT();
   const isLocked = item.status === "locked" || item.status === "dispatched";
   const canPlayNext = isPrivileged && !isPending && !isLocked && !isOptimistic && indexInUnlocked > 0;
-  const canMoveUp = canReorder && !isPending && !isLocked && !isOptimistic && indexInUnlocked > 0;
-  const canMoveDown =
-    canReorder &&
-    !isPending &&
-    !isLocked &&
-    !isOptimistic &&
-    indexInUnlocked >= 0 &&
-    indexInUnlocked < totalUnlocked - 1;
 
   const stopDrag = (e: React.PointerEvent) => {
     e.stopPropagation();
@@ -174,28 +160,6 @@ const TrackRowContent = memo(function TrackRowContent({
             </button>
           </>
         )}
-        {canMoveUp && (
-          <button
-            type="button"
-            onClick={() => onMove(item.id, indexInUnlocked - 1)}
-            className="hidden h-7 w-7 items-center justify-center rounded-full text-white/45 transition hover:bg-white/15 hover:text-white sm:flex"
-            aria-label={t("moveUp")}
-            title={t("moveUp")}
-          >
-            <ArrowUp className="h-3.5 w-3.5" />
-          </button>
-        )}
-        {canMoveDown && (
-          <button
-            type="button"
-            onClick={() => onMove(item.id, indexInUnlocked + 1)}
-            className="hidden h-7 w-7 items-center justify-center rounded-full text-white/45 transition hover:bg-white/15 hover:text-white sm:flex"
-            aria-label={t("moveDown")}
-            title={t("moveDown")}
-          >
-            <ArrowDown className="h-3.5 w-3.5" />
-          </button>
-        )}
         {canPlayNext && (
           <button
             type="button"
@@ -251,8 +215,10 @@ const DraggableQueueRow = memo(function DraggableQueueRow({
       value={rowProps.item}
       dragListener={false}
       dragControls={dragControls}
+      dragMomentum={false}
+      layout="position"
       onDragEnd={onDragEnd}
-      className="list-none"
+      className="relative list-none"
     >
       <TrackRowContent
         {...rowProps}
@@ -280,7 +246,6 @@ export const QueueDrawer = memo(function QueueDrawer({
   onReject,
   onRemove,
   onPlayNext,
-  onMove,
   onClearQueue,
   onReorder,
 }: QueueDrawerProps) {
@@ -378,6 +343,21 @@ export const QueueDrawer = memo(function QueueDrawer({
     }
   }, [queue]);
 
+  // Recover cleanly if a mobile touch drag is interrupted by OS gesture/scroll (pointercancel)
+  useEffect(() => {
+    const resetInterruptedDrag = () => {
+      if (!isDraggingRef.current) return;
+      isDraggingRef.current = false;
+      if (!dirtyOrderRef.current) {
+        setLocalUnlocked(unlockedItems);
+      }
+    };
+    window.addEventListener("pointercancel", resetInterruptedDrag);
+    return () => {
+      window.removeEventListener("pointercancel", resetInterruptedDrag);
+    };
+  }, [unlockedItems]);
+
   useEffect(() => {
     if (!confirmingClear) return;
     const timer = window.setTimeout(() => setConfirmingClear(false), 4000);
@@ -456,7 +436,6 @@ export const QueueDrawer = memo(function QueueDrawer({
       item,
       isPending,
       indexInUnlocked,
-      totalUnlocked: localUnlocked.length,
       adderName,
       isPrivileged,
       canReorder,
@@ -466,7 +445,6 @@ export const QueueDrawer = memo(function QueueDrawer({
       onReject: (id: string) => void onReject(id),
       onRemove: (id: string) => void onRemove(id),
       onPlayNext: (id: string) => void onPlayNext(id),
-      onMove: (id: string, idx: number) => void onMove(id, idx),
     };
   };
 
@@ -675,7 +653,7 @@ export const QueueDrawer = memo(function QueueDrawer({
           </div>
 
           {/* Borderless Scrollable Queue List */}
-          <div className="apple-scroll-fade min-h-0 flex-1 overflow-y-auto pr-0.5 pb-4">
+          <motion.div layoutScroll className="apple-scroll-fade min-h-0 flex-1 overflow-y-auto pr-0.5 pb-4">
             {tab === "pending" ? (
               pending.length === 0 ? (
                 <div className="flex flex-col items-center justify-center py-12 text-center text-white/55">
@@ -793,7 +771,7 @@ export const QueueDrawer = memo(function QueueDrawer({
                 )}
               </div>
             )}
-          </div>
+          </motion.div>
         </>
       )}
     </div>
