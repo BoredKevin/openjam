@@ -17,7 +17,6 @@ function TrackHeaderActions({
 }: TrackHeaderActionsProps) {
   const { t } = useT();
   const dim = size === "sm" ? "h-8 w-8" : "h-9 w-9";
-  const iconDim = size === "sm" ? "h-4 w-4" : "h-4 w-4";
 
   return (
     <div className="flex shrink-0 items-center gap-2">
@@ -26,18 +25,18 @@ function TrackHeaderActions({
         onClick={onOpenQr}
         aria-label={t("shareRoom")}
         title={t("shareRoom")}
-        className={`flex ${dim} items-center justify-center rounded-full bg-white/[0.14] text-white/90 backdrop-blur-md transition hover:bg-white/[0.24] hover:text-white active:scale-95`}
+        className={`flex ${dim} items-center justify-center rounded-full bg-white/[0.15] text-white/90 backdrop-blur-md transition hover:bg-white/[0.25] hover:text-white active:scale-95`}
       >
-        <QrCode className={iconDim} />
+        <QrCode className="h-4 w-4" />
       </button>
       <button
         type="button"
         onClick={onLeave}
         aria-label={t("leaveRoom")}
         title={t("leaveRoom")}
-        className={`flex ${dim} items-center justify-center rounded-full bg-white/[0.14] text-white/90 backdrop-blur-md transition hover:bg-red-500/35 hover:text-white active:scale-95`}
+        className={`flex ${dim} items-center justify-center rounded-full bg-white/[0.15] text-white/90 backdrop-blur-md transition hover:bg-red-500/35 hover:text-white active:scale-95`}
       >
-        <LogOut className={iconDim} />
+        <LogOut className="h-4 w-4" />
       </button>
     </div>
   );
@@ -45,16 +44,19 @@ function TrackHeaderActions({
 
 interface NowPlayingArtworkProps {
   nowPlaying: NowPlaying;
+  compact?: boolean;
   onOpenQr: () => void;
   onLeave: () => void;
 }
 
 /**
  * Full-bleed Apple Music artwork + left-aligned track title/artist + QR & Exit buttons.
- * No card container; sits directly over the full-page AmbientBackdrop.
+ * Fluidly adapts artwork size to viewport height so portrait phones and rotated landscape
+ * phones have balanced proportions with zero dead whitespace or clipping.
  */
 export const NowPlayingArtwork = memo(function NowPlayingArtwork({
   nowPlaying,
+  compact = false,
   onOpenQr,
   onLeave,
 }: NowPlayingArtworkProps) {
@@ -65,9 +67,13 @@ export const NowPlayingArtwork = memo(function NowPlayingArtwork({
     <div className="flex w-full flex-col items-center">
       {/* Album Art with Apple Music play/pause scale spring */}
       <motion.div
-        animate={{ scale: hasTrack && nowPlaying.isPlaying ? 1 : 0.9 }}
+        animate={{ scale: hasTrack && nowPlaying.isPlaying ? 1 : 0.92 }}
         transition={{ type: "spring", stiffness: 260, damping: 26 }}
-        className="relative aspect-square w-full max-w-[300px] overflow-hidden rounded-2xl bg-white/[0.08] shadow-[0_24px_60px_rgba(0,0,0,0.45)] sm:max-w-[340px] lg:max-w-[370px]"
+        className={`relative aspect-square overflow-hidden rounded-2xl bg-white/[0.08] shadow-[0_24px_60px_rgba(0,0,0,0.45)] ${
+          compact
+            ? "h-[clamp(108px,36dvh,190px)] w-[clamp(108px,36dvh,190px)]"
+            : "w-full max-w-[min(86vw,360px,45dvh)]"
+        }`}
       >
         {nowPlaying.albumArtUrl ? (
           <img
@@ -77,23 +83,35 @@ export const NowPlayingArtwork = memo(function NowPlayingArtwork({
           />
         ) : (
           <div className="flex h-full w-full items-center justify-center">
-            <Music2 className="h-16 w-16 text-white/30" />
+            <Music2 className={compact ? "h-10 w-10 text-white/30" : "h-16 w-16 text-white/30"} />
           </div>
         )}
       </motion.div>
 
       {/* Track Title/Artist on Left + QR & Exit Buttons on Right */}
-      <div className="mt-7 flex w-full items-center justify-between gap-3">
+      <div className={`flex w-full items-center justify-between gap-3 ${compact ? "mt-3" : "mt-5"}`}>
         <div className="min-w-0 flex-1 text-left">
-          <h2 className="truncate text-xl font-bold tracking-tight text-white sm:text-2xl">
+          <h2
+            className={`truncate font-bold tracking-tight text-white ${
+              compact ? "text-base sm:text-lg" : "text-xl sm:text-2xl"
+            }`}
+          >
             {hasTrack ? nowPlaying.title || t("unknownTrack") : t("nothingPlaying")}
           </h2>
-          <p className="mt-0.5 truncate text-base font-medium text-white/65">
+          <p
+            className={`truncate font-medium text-white/70 ${
+              compact ? "text-xs sm:text-sm" : "mt-0.5 text-sm sm:text-base"
+            }`}
+          >
             {hasTrack ? nowPlaying.artist || t("unknownArtist") : t("nothingPlayingHint")}
           </p>
         </div>
 
-        <TrackHeaderActions onOpenQr={onOpenQr} onLeave={onLeave} size="md" />
+        <TrackHeaderActions
+          onOpenQr={onOpenQr}
+          onLeave={onLeave}
+          size={compact ? "sm" : "md"}
+        />
       </div>
     </div>
   );
@@ -107,7 +125,7 @@ interface MiniPlayerHeaderProps {
 }
 
 /**
- * Compact Apple Music top mini-player header used in Lyrics & Queue views on mobile.
+ * Compact Apple Music top mini-player header used in portrait Lyrics & Queue views.
  * Replaces Star / More buttons with QR Code and Exit buttons.
  */
 export const MiniPlayerHeader = memo(function MiniPlayerHeader({
@@ -120,14 +138,14 @@ export const MiniPlayerHeader = memo(function MiniPlayerHeader({
   const hasTrack = Boolean(nowPlaying.trackUri);
 
   return (
-    <div className="flex w-full shrink-0 items-center justify-between gap-3 pb-3">
+    <div className="flex w-full shrink-0 items-center justify-between gap-3 pb-2.5">
       <button
         type="button"
         onClick={onReturnToArtwork}
         className="group flex min-w-0 flex-1 items-center gap-3 text-left"
         title={t("nowPlaying")}
       >
-        <div className="h-12 w-12 shrink-0 overflow-hidden rounded-lg bg-white/10 shadow-md transition group-hover:scale-[1.03]">
+        <div className="h-11 w-11 shrink-0 overflow-hidden rounded-lg bg-white/10 shadow-md transition group-hover:scale-[1.03]">
           {nowPlaying.albumArtUrl ? (
             <img
               src={nowPlaying.albumArtUrl}
@@ -144,7 +162,7 @@ export const MiniPlayerHeader = memo(function MiniPlayerHeader({
           <p className="truncate text-sm font-bold leading-snug text-white">
             {hasTrack ? nowPlaying.title || t("unknownTrack") : t("nothingPlaying")}
           </p>
-          <p className="truncate text-xs font-medium text-white/65">
+          <p className="truncate text-xs font-medium text-white/70">
             {hasTrack ? nowPlaying.artist || t("unknownArtist") : t("nothingPlayingHint")}
           </p>
         </div>
