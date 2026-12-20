@@ -152,6 +152,9 @@ export const en = {
   lyricsOffsetToggle: "Lyrics timing offset",
   airplayHostSettings: "Speaker & Room Settings",
   airplayUnlockHost: "Speaker · Tap to unlock host controls",
+  membersTitle: "Listeners",
+  badgeVotedSkip: "Voted Skip",
+  youLabel: "You",
 } as const;
 
 export type TranslationKey = keyof typeof en;

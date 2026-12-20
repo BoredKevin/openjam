@@ -154,4 +154,7 @@ export const id: Dictionary = {
   lyricsOffsetToggle: "Penyesuaian waktu lirik",
   airplayHostSettings: "Speaker & Pengaturan Ruang",
   airplayUnlockHost: "Speaker · Ketuk untuk buka kontrol host",
+  membersTitle: "Pendengar",
+  badgeVotedSkip: "Pilih Lewati",
+  youLabel: "Kamu",
 };
