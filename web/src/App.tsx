@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Loader2, LogOut, QrCode, Users, WifiOff } from "lucide-react";
+import { Ban, Loader2, LogOut, QrCode, UserMinus, Users, WifiOff } from "lucide-react";
 import { AmbientBackdrop } from "./components/glass/AmbientBackdrop";
-import { GlassButton } from "./components/glass/GlassCard";
+import { GlassButton, GlassCard } from "./components/glass/GlassCard";
 import { NumericCodePad } from "./components/join/NumericCodePad";
 import { BraccatoLyricsPanel } from "./components/room/BraccatoLyricsPanel";
 import { HostControlDrawer } from "./components/room/HostControlDrawer";
@@ -22,8 +22,10 @@ import {
   saveStoredSession,
 } from "./lib/hostClient";
 import type {
+  BanRecord,
   ConnectionStatus,
   Member,
+  MemberRemovedPayload,
   NowPlaying,
   Permissions,
   QueueItem,
@@ -144,6 +146,8 @@ export function App() {
   const [hostDrawerOpen, setHostDrawerOpen] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
   const [membersOpen, setMembersOpen] = useState(false);
+  const [bans, setBans] = useState<BanRecord[]>([]);
+  const [removedNotice, setRemovedNotice] = useState<MemberRemovedPayload | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const clientRef = useRef<HostClient | null>(null);
@@ -152,6 +156,7 @@ export function App() {
   const toastTimerRef = useRef<number | null>(null);
   const lastReResolveAtRef = useRef<number>(0);
   const rejoiningRef = useRef<boolean>(false);
+  const removedByModerationRef = useRef<boolean>(false);
   const clockSyncRef = useRef<ClockSyncState | null>(null);
   const syncTimersRef = useRef<number[]>([]);
   const syncInFlightRef = useRef<boolean>(false);
@@ -301,12 +306,13 @@ export function App() {
     clearStoredSession();
     setSession(null);
     setSnapshot(null);
+    setBans([]);
     setConnStatus("connecting");
     window.history.replaceState(null, "", "/");
   }, []);
 
   const handleAuthExpired = useCallback(async (expiredSession: StoredSession) => {
-    if (rejoiningRef.current) return;
+    if (rejoiningRef.current || removedByModerationRef.current) return;
     rejoiningRef.current = true;
     try {
       if (expiredSession.code) {
@@ -328,7 +334,19 @@ export function App() {
         setSession(next);
         return;
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 403 && err.body?.code === "PERMABANNED") {
+        clearStoredSession();
+        setSession(null);
+        setSnapshot(null);
+        setBans([]);
+        setRemovedNotice({
+          action: "ban",
+          reason: typeof err.body.reason === "string" ? err.body.reason : "",
+        });
+        window.history.replaceState(null, "", "/");
+        return;
+      }
       // Room ended, host offline, or user banned -> fall through to clean exit
     } finally {
       rejoiningRef.current = false;
@@ -400,8 +418,15 @@ export function App() {
             };
             saveStoredSession(next);
             setSession(next);
-          } catch {
-            setJoinError(t("errConnectionFailed"));
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 403 && err.body?.code === "PERMABANNED") {
+              setRemovedNotice({
+                action: "ban",
+                reason: typeof err.body.reason === "string" ? err.body.reason : "",
+              });
+            } else {
+              setJoinError(t("errConnectionFailed"));
+            }
           } finally {
             setJoining(false);
           }
@@ -426,6 +451,7 @@ export function App() {
     clientRef.current = client;
     let cancelled = false;
 
+    removedByModerationRef.current = false;
     clockSyncRef.current = null;
     lastBurstTrackRef.current = null;
 
@@ -533,6 +559,22 @@ export function App() {
         setSession(migrated);
         showToast(t("toastHostMigrated"));
       },
+      onMemberRemoved: (payload) => {
+        removedByModerationRef.current = true;
+        clearStoredSession();
+        setHostDrawerOpen(false);
+        setQrOpen(false);
+        setMembersOpen(false);
+        setBans([]);
+        setSession(null);
+        setSnapshot(null);
+        setConnStatus("connecting");
+        setRemovedNotice(payload);
+        window.history.replaceState(null, "", "/");
+      },
+      onBansUpdated: (nextBans) => {
+        setBans(nextBans);
+      },
     });
 
     const onVisibilityChange = () => {
@@ -632,8 +674,16 @@ export function App() {
       window.history.replaceState(null, "", `/#c=${clean}`);
     } catch (err) {
       if (err instanceof ApiError) {
-        if (err.status === 429) setJoinError(t("errRateLimited"));
-        else setJoinError(t("errConnectionFailed"));
+        if (err.status === 403 && err.body?.code === "PERMABANNED") {
+          setRemovedNotice({
+            action: "ban",
+            reason: typeof err.body.reason === "string" ? err.body.reason : "",
+          });
+        } else if (err.status === 429) {
+          setJoinError(t("errRateLimited"));
+        } else {
+          setJoinError(t("errConnectionFailed"));
+        }
       } else {
         setJoinError(t("errConnectionFailed"));
       }
@@ -1463,12 +1513,23 @@ export function App() {
                 role={session.role}
                 permissions={snapshot.permissions}
                 members={snapshot.members}
+                bans={bans}
                 activeDeviceId={snapshot.activeDeviceId}
                 onVerifyPin={handleVerifyPin}
                 onFetchDevices={async () => {
                   if (!clientRef.current) return [];
                   const res = await clientRef.current.getDevices();
                   return res.devices;
+                }}
+                onFetchBans={async () => {
+                  if (!clientRef.current) return [];
+                  try {
+                    const res = await clientRef.current.getBans();
+                    setBans(res.bans);
+                    return res.bans;
+                  } catch {
+                    return [];
+                  }
                 }}
                 onSelectDevice={async (deviceId, deviceName) => {
                   if (!clientRef.current) return;
@@ -1529,7 +1590,7 @@ export function App() {
                     showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
                   }
                 }}
-                onManageMember={async (memberId, action) => {
+                onManageMember={async (memberId, action, options) => {
                   if (!clientRef.current) return;
                   const prevMembers = snapshotRef.current?.members;
                   setSnapshot((prev) => {
@@ -1552,16 +1613,37 @@ export function App() {
                     return { ...prev, members: nextMembers };
                   });
                   try {
-                    const res = await clientRef.current.manageMember(memberId, action);
+                    const res = await clientRef.current.manageMember(memberId, action, options);
                     setSnapshot((prev) =>
                       prev ? { ...prev, members: res.members } : prev
                     );
+                    if (Array.isArray(res.bans)) {
+                      setBans(res.bans);
+                    }
+                    if (action === "kick") {
+                      showToast(t("toastMemberKicked"));
+                    } else if (action === "ban") {
+                      showToast(t("toastMemberBanned"));
+                    }
                   } catch (err) {
                     if (prevMembers) {
                       setSnapshot((prev) =>
                         prev ? { ...prev, members: prevMembers } : prev
                       );
                     }
+                    showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+                  }
+                }}
+                onDeleteBan={async (banId) => {
+                  if (!clientRef.current) return;
+                  const prevBans = bans;
+                  setBans((cur) => cur.filter((b) => b.banId !== banId));
+                  try {
+                    const res = await clientRef.current.deleteBan(banId);
+                    setBans(res.bans);
+                    showToast(t("toastBanRemoved"));
+                  } catch (err) {
+                    setBans(prevBans);
                     showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
                   }
                 }}
@@ -1634,6 +1716,75 @@ export function App() {
           )}
         </div>
       )}
+
+      {/* Kick / Permaban Reason Modal */}
+      <AnimatePresence>
+        {removedNotice && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-md"
+            onClick={() => setRemovedNotice(null)}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.94, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              transition={{ type: "spring", stiffness: 320, damping: 28 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm"
+            >
+              <GlassCard className="p-6 text-center">
+                <div
+                  className={`mx-auto mb-3.5 flex h-12 w-12 items-center justify-center rounded-2xl border ${
+                    removedNotice.action === "ban"
+                      ? "border-red-400/35 bg-red-500/20 text-red-300"
+                      : "border-amber-400/35 bg-amber-500/20 text-amber-200"
+                  }`}
+                >
+                  {removedNotice.action === "ban" ? (
+                    <Ban className="h-6 w-6" />
+                  ) : (
+                    <UserMinus className="h-6 w-6" />
+                  )}
+                </div>
+
+                <h3 className="text-lg font-bold tracking-tight text-white">
+                  {removedNotice.action === "ban"
+                    ? t("permabannedTitle")
+                    : t("kickedTitle")}
+                </h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-white/65">
+                  {removedNotice.action === "ban"
+                    ? t("permabannedSubtitle")
+                    : t("kickedSubtitle")}
+                </p>
+
+                <div className="mt-4 rounded-2xl border border-white/10 bg-white/[0.05] px-4 py-3 text-left">
+                  <p className="text-[10px] font-semibold uppercase tracking-wider text-white/45">
+                    {t("moderationReasonLabel")}
+                  </p>
+                  <p className="mt-1 break-words text-sm text-white/90">
+                    {removedNotice.reason?.trim()
+                      ? removedNotice.reason
+                      : t("noReasonProvided")}
+                  </p>
+                </div>
+
+                <GlassButton
+                  type="button"
+                  variant="primary"
+                  className="mt-5 w-full"
+                  onClick={() => setRemovedNotice(null)}
+                >
+                  {t("dismissNotice")}
+                </GlassButton>
+              </GlassCard>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Subtle Glass Toast */}
       <AnimatePresence>

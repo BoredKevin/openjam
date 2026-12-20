@@ -13,6 +13,7 @@ import {
   RefreshCw,
   Shield,
   Speaker,
+  Trash2,
   UserMinus,
   Volume2,
   VolumeX,
@@ -20,6 +21,7 @@ import {
 } from "lucide-react";
 import { useT } from "../../i18n";
 import type {
+  BanRecord,
   Device,
   HandoffInitResponse,
   Member,
@@ -35,15 +37,19 @@ interface HostControlDrawerProps {
   role: Role;
   permissions: Permissions;
   members: Record<string, Member>;
+  bans: BanRecord[];
   activeDeviceId: string | null;
   onVerifyPin: (pin: string) => Promise<void>;
   onFetchDevices: () => Promise<Device[]>;
+  onFetchBans: () => Promise<BanRecord[]>;
   onSelectDevice: (deviceId: string, deviceName?: string) => Promise<void>;
   onUpdatePermissions: (patch: Partial<Permissions>) => Promise<void>;
   onManageMember: (
     memberId: string,
-    action: "promote" | "demote" | "kick" | "ban" | "mute" | "unmute"
+    action: "promote" | "demote" | "kick" | "ban" | "mute" | "unmute",
+    options?: { reason?: string; banIp?: boolean }
   ) => Promise<void>;
+  onDeleteBan: (banId: string) => Promise<void>;
   onTransferHost: (targetMemberId: string) => Promise<void>;
   onInitHandoff: () => Promise<HandoffInitResponse | null>;
 }
@@ -90,12 +96,15 @@ export function HostControlDrawer({
   role,
   permissions,
   members,
+  bans,
   activeDeviceId,
   onVerifyPin,
   onFetchDevices,
+  onFetchBans,
   onSelectDevice,
   onUpdatePermissions,
   onManageMember,
+  onDeleteBan,
   onTransferHost,
   onInitHandoff,
 }: HostControlDrawerProps) {
@@ -108,6 +117,9 @@ export function HostControlDrawer({
   const [devices, setDevices] = useState<Device[]>([]);
   const [loadingDevices, setLoadingDevices] = useState(false);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
+  const [moderationReason, setModerationReason] = useState("");
+  const [banIpChecked, setBanIpChecked] = useState(false);
+  const [deletingBanId, setDeletingBanId] = useState<string | null>(null);
   const [handoff, setHandoff] = useState<HandoffInitResponse | null>(null);
   const [handoffLoading, setHandoffLoading] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -134,9 +146,12 @@ export function HostControlDrawer({
   useEffect(() => {
     if (open && isPrivileged) {
       void loadDevices();
+      void onFetchBans();
     }
     if (!open) {
       setConfirmAction(null);
+      setModerationReason("");
+      setBanIpChecked(false);
       setCopiedCmd(false);
     }
   }, [open, isPrivileged]);
@@ -433,165 +448,278 @@ export function HostControlDrawer({
                           const pendingConfirm =
                             confirmAction?.memberId === m.memberId ? confirmAction.type : null;
 
+                          const isRemovalConfirm =
+                            pendingConfirm === "kick" || pendingConfirm === "ban";
                           return (
                             <div
                               key={m.memberId}
-                              className="flex items-center justify-between gap-2 rounded-2xl border border-white/10 bg-white/[0.04] px-3.5 py-2.5"
+                              className="rounded-2xl border border-white/10 bg-white/[0.04] px-3.5 py-2.5"
                             >
-                              <div className="flex min-w-0 items-center gap-2.5">
-                                <span
-                                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white"
-                                  style={{ backgroundColor: m.avatarColor }}
-                                >
-                                  {m.displayName.slice(0, 1).toUpperCase()}
-                                </span>
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-1.5">
-                                    <p className="truncate text-sm font-medium text-white">
-                                      {m.displayName}
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex min-w-0 items-center gap-2.5">
+                                  <span
+                                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white"
+                                    style={{ backgroundColor: m.avatarColor }}
+                                  >
+                                    {m.displayName.slice(0, 1).toUpperCase()}
+                                  </span>
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5">
+                                      <p className="truncate text-sm font-medium text-white">
+                                        {m.displayName}
+                                      </p>
+                                      {m.isMuted && (
+                                        <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
+                                          {t("mutedBadge")}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p className="text-[11px] text-white/50">
+                                      {m.role === "host"
+                                        ? t("roleHost")
+                                        : m.role === "cohost"
+                                          ? t("roleCohost")
+                                          : t("roleGuest")}
                                     </p>
-                                    {m.isMuted && (
-                                      <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
-                                        {t("mutedBadge")}
-                                      </span>
-                                    )}
                                   </div>
-                                  <p className="text-[11px] text-white/50">
-                                    {m.role === "host"
-                                      ? t("roleHost")
-                                      : m.role === "cohost"
-                                        ? t("roleCohost")
-                                        : t("roleGuest")}
-                                  </p>
                                 </div>
-                              </div>
 
-                              {canModerate && (
-                                <div className="flex shrink-0 items-center gap-1">
-                                  {pendingConfirm ? (
-                                    <>
+                                {canModerate && (
+                                  <div className="flex shrink-0 items-center gap-1">
+                                    {pendingConfirm === "transfer" ? (
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setConfirmAction(null);
+                                            void onTransferHost(m.memberId);
+                                          }}
+                                          className="rounded-full bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-neutral-950 transition hover:bg-amber-300"
+                                        >
+                                          {t("confirmTransferHost")}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmAction(null)}
+                                          className="rounded-full px-2 py-1 text-[11px] text-white/65 hover:bg-white/10 hover:text-white"
+                                        >
+                                          {t("cancel")}
+                                        </button>
+                                      </>
+                                    ) : isRemovalConfirm ? (
                                       <button
                                         type="button"
                                         onClick={() => {
                                           setConfirmAction(null);
-                                          if (pendingConfirm === "transfer") {
-                                            void onTransferHost(m.memberId);
-                                          } else {
-                                            void onManageMember(m.memberId, pendingConfirm);
-                                          }
+                                          setModerationReason("");
+                                          setBanIpChecked(false);
                                         }}
-                                        className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition ${
-                                          pendingConfirm === "transfer"
-                                            ? "bg-amber-400 text-neutral-950 hover:bg-amber-300"
-                                            : "bg-red-500 text-white hover:bg-red-400"
-                                        }`}
-                                      >
-                                        {pendingConfirm === "transfer"
-                                          ? t("confirmTransferHost")
-                                          : pendingConfirm === "kick"
-                                            ? t("confirmKick")
-                                            : t("confirmBan")}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => setConfirmAction(null)}
                                         className="rounded-full px-2 py-1 text-[11px] text-white/65 hover:bg-white/10 hover:text-white"
                                       >
                                         {t("cancel")}
                                       </button>
-                                    </>
-                                  ) : (
-                                    <>
-                                      {role === "host" && (
-                                        <>
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              setConfirmAction({
-                                                memberId: m.memberId,
-                                                type: "transfer",
-                                              })
-                                            }
-                                            className="rounded-full p-1.5 text-white/60 hover:bg-amber-500/20 hover:text-amber-300"
-                                            title={t("transferHost")}
-                                            aria-label={t("transferHost")}
-                                          >
-                                            <Crown className="h-4 w-4" />
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              void onManageMember(
-                                                m.memberId,
-                                                m.role === "cohost" ? "demote" : "promote"
-                                              )
-                                            }
-                                            className="rounded-full p-1.5 text-white/60 hover:bg-white/10 hover:text-amber-300"
-                                            title={m.role === "cohost" ? t("demote") : t("promote")}
-                                            aria-label={m.role === "cohost" ? t("demote") : t("promote")}
-                                          >
-                                            <Shield className="h-4 w-4" />
-                                          </button>
-                                        </>
-                                      )}
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          void onManageMember(
-                                            m.memberId,
-                                            m.isMuted ? "unmute" : "mute"
-                                          )
-                                        }
-                                        className={`rounded-full p-1.5 transition ${
-                                          m.isMuted
-                                            ? "bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
-                                            : "text-white/60 hover:bg-white/10 hover:text-amber-200"
-                                        }`}
-                                        title={m.isMuted ? t("unmute") : t("mute")}
-                                        aria-label={m.isMuted ? t("unmute") : t("mute")}
-                                      >
-                                        {m.isMuted ? (
-                                          <Volume2 className="h-4 w-4" />
-                                        ) : (
-                                          <VolumeX className="h-4 w-4" />
+                                    ) : (
+                                      <>
+                                        {role === "host" && (
+                                          <>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setModerationReason("");
+                                                setBanIpChecked(false);
+                                                setConfirmAction({
+                                                  memberId: m.memberId,
+                                                  type: "transfer",
+                                                });
+                                              }}
+                                              className="rounded-full p-1.5 text-white/60 hover:bg-amber-500/20 hover:text-amber-300"
+                                              title={t("transferHost")}
+                                              aria-label={t("transferHost")}
+                                            >
+                                              <Crown className="h-4 w-4" />
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                void onManageMember(
+                                                  m.memberId,
+                                                  m.role === "cohost" ? "demote" : "promote"
+                                                )
+                                              }
+                                              className="rounded-full p-1.5 text-white/60 hover:bg-white/10 hover:text-amber-300"
+                                              title={m.role === "cohost" ? t("demote") : t("promote")}
+                                              aria-label={m.role === "cohost" ? t("demote") : t("promote")}
+                                            >
+                                              <Shield className="h-4 w-4" />
+                                            </button>
+                                          </>
                                         )}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          setConfirmAction({
-                                            memberId: m.memberId,
-                                            type: "kick",
-                                          })
-                                        }
-                                        className="rounded-full p-1.5 text-white/60 hover:bg-white/10 hover:text-white"
-                                        title={t("kick")}
-                                        aria-label={t("kick")}
-                                      >
-                                        <UserMinus className="h-4 w-4" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          setConfirmAction({
-                                            memberId: m.memberId,
-                                            type: "ban",
-                                          })
-                                        }
-                                        className="rounded-full p-1.5 text-white/60 hover:bg-red-500/20 hover:text-red-300"
-                                        title={t("ban")}
-                                        aria-label={t("ban")}
-                                      >
-                                        <Ban className="h-4 w-4" />
-                                      </button>
-                                    </>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            void onManageMember(
+                                              m.memberId,
+                                              m.isMuted ? "unmute" : "mute"
+                                            )
+                                          }
+                                          className={`rounded-full p-1.5 transition ${
+                                            m.isMuted
+                                              ? "bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
+                                              : "text-white/60 hover:bg-white/10 hover:text-amber-200"
+                                          }`}
+                                          title={m.isMuted ? t("unmute") : t("mute")}
+                                          aria-label={m.isMuted ? t("unmute") : t("mute")}
+                                        >
+                                          {m.isMuted ? (
+                                            <Volume2 className="h-4 w-4" />
+                                          ) : (
+                                            <VolumeX className="h-4 w-4" />
+                                          )}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setModerationReason("");
+                                            setBanIpChecked(false);
+                                            setConfirmAction({
+                                              memberId: m.memberId,
+                                              type: "kick",
+                                            });
+                                          }}
+                                          className="rounded-full p-1.5 text-white/60 hover:bg-white/10 hover:text-white"
+                                          title={t("kick")}
+                                          aria-label={t("kick")}
+                                        >
+                                          <UserMinus className="h-4 w-4" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setModerationReason("");
+                                            setBanIpChecked(false);
+                                            setConfirmAction({
+                                              memberId: m.memberId,
+                                              type: "ban",
+                                            });
+                                          }}
+                                          className="rounded-full p-1.5 text-white/60 hover:bg-red-500/20 hover:text-red-300"
+                                          title={t("permaban")}
+                                          aria-label={t("permaban")}
+                                        >
+                                          <Ban className="h-4 w-4" />
+                                        </button>
+                                      </>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+
+                              {canModerate && isRemovalConfirm && (
+                                <div className="mt-2.5 space-y-2 border-t border-white/10 pt-2.5">
+                                  <input
+                                    type="text"
+                                    value={moderationReason}
+                                    onChange={(e) => setModerationReason(e.target.value)}
+                                    maxLength={200}
+                                    placeholder={t("moderationReasonPlaceholder")}
+                                    className="w-full rounded-xl border border-white/15 bg-black/35 px-3 py-2 text-xs text-white placeholder:text-white/40 focus:border-white/35 focus:outline-none"
+                                  />
+                                  {pendingConfirm === "ban" && (
+                                    <label className="flex cursor-pointer items-start gap-2 text-[11px] leading-snug text-white/75">
+                                      <input
+                                        type="checkbox"
+                                        checked={banIpChecked}
+                                        onChange={(e) => setBanIpChecked(e.target.checked)}
+                                        className="mt-0.5 h-3.5 w-3.5 rounded border-white/30 bg-black/40 accent-red-500"
+                                      />
+                                      <span>{t("alsoBanIpLabel")}</span>
+                                    </label>
                                   )}
+                                  <div className="flex items-center justify-end gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const reason = moderationReason.trim();
+                                        const banIp = pendingConfirm === "ban" ? banIpChecked : false;
+                                        setConfirmAction(null);
+                                        setModerationReason("");
+                                        setBanIpChecked(false);
+                                        void onManageMember(m.memberId, pendingConfirm, {
+                                          reason,
+                                          banIp,
+                                        });
+                                      }}
+                                      className="rounded-full bg-red-500 px-3 py-1.5 text-[11px] font-semibold text-white transition hover:bg-red-400"
+                                    >
+                                      {pendingConfirm === "kick"
+                                        ? t("confirmKick")
+                                        : t("confirmPermaban")}
+                                    </button>
+                                  </div>
                                 </div>
                               )}
                             </div>
                           );
                         })}
                       </div>
+                    </section>
+
+                    {/* Permabanned Users (Host & Co-host) */}
+                    <section>
+                      <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-white/55">
+                        {t("bannedUsersSection")} ({bans.length})
+                      </h4>
+                      {bans.length === 0 ? (
+                        <p className="rounded-2xl border border-white/10 bg-white/[0.03] px-3.5 py-3 text-xs text-white/50">
+                          {t("noBannedUsers")}
+                        </p>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {bans.map((b) => (
+                            <div
+                              key={b.banId}
+                              className="flex items-center justify-between gap-2.5 rounded-2xl border border-red-400/20 bg-red-500/[0.06] px-3 py-2.5"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <p className="truncate text-sm font-medium text-white">
+                                    {b.displayName}
+                                  </p>
+                                  {b.banIp && (
+                                    <span className="rounded-full bg-red-500/25 px-1.5 py-0.5 text-[10px] font-medium text-red-200">
+                                      {t("banIpBadge")}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="mt-0.5 break-words text-xs text-white/75">
+                                  {b.reason ? b.reason : t("noReasonProvided")}
+                                </p>
+                                <p className="mt-0.5 text-[10px] text-white/45">
+                                  {t("bannedByLabel")} {b.bannedBy}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={deletingBanId === b.banId}
+                                onClick={async () => {
+                                  setDeletingBanId(b.banId);
+                                  try {
+                                    await onDeleteBan(b.banId);
+                                  } finally {
+                                    setDeletingBanId((prev) => (prev === b.banId ? null : prev));
+                                  }
+                                }}
+                                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-white/15 bg-white/[0.08] px-2.5 py-1.5 text-[11px] font-medium text-white/85 transition hover:bg-white/[0.18] hover:text-white disabled:opacity-50"
+                                title={t("unbanUser")}
+                                aria-label={t("unbanUser")}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                <span>{t("unbanUser")}</span>
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </section>
 
                     {/* Seamless Cross-Machine Server Handoff (Host Only) */}
