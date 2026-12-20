@@ -6,7 +6,7 @@
   html,
   body {
     font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
-    background-color: #07080c;
+    background-color: #101014;
     color: #ffffff;
     overscroll-behavior-y: none;
   }
@@ -18,8 +18,8 @@
 
 /* Subtle glass scrollbar */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
@@ -94,6 +94,102 @@ input[type="range"].glass-slider::-moz-range-thumb {
   background: #ffffff;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
   transition: transform 0.15s ease;
+}
+
+/* Apple Music-style slim scrubber & volume bar */
+input[type="range"].apple-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+  height: 20px;
+}
+
+input[type="range"].apple-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: linear-gradient(
+    to right,
+    rgba(255, 255, 255, 0.88) 0%,
+    rgba(255, 255, 255, 0.88) var(--progress, 0%),
+    rgba(255, 255, 255, 0.22) var(--progress, 0%),
+    rgba(255, 255, 255, 0.22) 100%
+  );
+  transition: height 0.15s ease;
+}
+
+input[type="range"].apple-slider:hover:not(:disabled)::-webkit-slider-runnable-track {
+  height: 8px;
+}
+
+input[type="range"].apple-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 12px;
+  width: 12px;
+  border-radius: 9999px;
+  background: #ffffff;
+  margin-top: -3px;
+  opacity: 0;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+input[type="range"].apple-slider:hover:not(:disabled)::-webkit-slider-thumb,
+input[type="range"].apple-slider:active:not(:disabled)::-webkit-slider-thumb,
+input[type="range"].apple-slider:focus-visible:not(:disabled)::-webkit-slider-thumb {
+  opacity: 1;
+  transform: scale(1.1);
+}
+
+input[type="range"].apple-slider:disabled {
+  cursor: default;
+}
+
+input[type="range"].apple-slider::-moz-range-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.22);
+}
+
+input[type="range"].apple-slider::-moz-range-progress {
+  height: 6px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.88);
+}
+
+input[type="range"].apple-slider::-moz-range-thumb {
+  border: none;
+  height: 12px;
+  width: 12px;
+  border-radius: 9999px;
+  background: #ffffff;
+  opacity: 0;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  transition: opacity 0.15s ease;
+}
+
+input[type="range"].apple-slider:hover:not(:disabled)::-moz-range-thumb,
+input[type="range"].apple-slider:active:not(:disabled)::-moz-range-thumb {
+  opacity: 1;
+}
+
+/* Soft vertical edge fade for borderless Apple Music lists */
+.apple-scroll-fade {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    #000 3%,
+    #000 92%,
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    #000 3%,
+    #000 92%,
+    transparent 100%
+  );
 }
 
 @media (prefers-reduced-motion: reduce) {
