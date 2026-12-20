@@ -140,6 +140,8 @@ export const id: Dictionary = {
   lyricsNotFoundHint: "Lagu ini mungkin instrumental atau belum terindeks.",
   lyricsError: "Gagal memuat lirik saat ini",
   lyricsProvidedBy: "Lirik disediakan oleh",
+  lyricsFrom: "Lirik dari",
+  lyricsSubmittedBy: "dikirim oleh",
   lyricsSyncWord: "Sinkron Kata",
   lyricsSyncLine: "Tersinkron",
   lyricsUnsyncedNotice: "Lirik teks biasa (tanpa penanda waktu)",

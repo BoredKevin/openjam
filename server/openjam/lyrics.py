@@ -1,4 +1,4 @@
-"""Host-side lyrics resolution engine powered by LRC.red, Deezer ISRC bridge, and LRCLib.
+"""Host-side lyrics resolution engine powered by LRC.red, Deezer ISRC bridge, Unison, and LRCLib.
 
 Runs exclusively on the OpenJam host machine so lyrics are fetched at most once
 per track, cached in a bounded LRU cache (including negative caching), and
@@ -30,6 +30,8 @@ USER_AGENT = f"OpenJam/{__version__} (+https://github.com/BoredKevin/openjam)"
 LRC_RED_BASE = "https://lrc.red"
 LRC_RED_SEARCH_URL = "https://lrc.red/api/v1"
 DEEZER_SEARCH_URL = "https://api.deezer.com/search"
+UNISON_BASE = "https://unison.betterlyrics.org"
+UNISON_LYRICS_URL = f"{UNISON_BASE}/lyrics"
 LRCLIB_GET_URL = "https://lrclib.net/api/get"
 
 DEFAULT_CACHE_MAX_ENTRIES = 100
@@ -37,6 +39,8 @@ DEFAULT_NOT_FOUND_TTL_SEC = 900.0  # 15 minutes
 DEFAULT_ERROR_TTL_SEC = 30.0  # 30 seconds
 DEFAULT_REQUEST_TIMEOUT_SEC = 4.0
 DURATION_TOLERANCE_SEC = 7.0
+UNISON_RETRY_DEFAULT_SEC = 1.0
+UNISON_RETRY_MAX_SEC = 2.0
 
 # Parenthetical/bracketed featured artists: (feat. ...), [ft. ...], (with ...)
 _FEAT_WITH_RE = re.compile(
@@ -95,6 +99,7 @@ _TRIBUTE_RE = re.compile(
 _LRC_LINE_RE = re.compile(r"\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]")
 _LRC_WORD_RE = re.compile(r"<\d{1,2}:\d{2}(?:[.:]\d{1,3})?>")
 _TTML_SPAN_BEGIN_RE = re.compile(r"<span\b[^>]*\bbegin=", re.IGNORECASE)
+_SPOTIFY_TRACK_ID_RE = re.compile(r"^spotify:track:([A-Za-z0-9]+)$")
 
 
 @dataclass
@@ -108,6 +113,8 @@ class LyricsResult:
     syncType: LyricsSyncType = "none"
     sourceLabel: str | None = None
     sourceUrl: str | None = None
+    submitterName: str | None = None
+    submitterUrl: str | None = None
     isrc: str | None = None
     updatedAt: int = 0
 
@@ -120,6 +127,8 @@ class LyricsResult:
             "syncType": self.syncType,
             "sourceLabel": self.sourceLabel,
             "sourceUrl": self.sourceUrl,
+            "submitterName": self.submitterName,
+            "submitterUrl": self.submitterUrl,
             "isrc": self.isrc,
             "updatedAt": self.updatedAt or int(time.time() * 1000),
         }
@@ -309,6 +318,43 @@ def _validate_lrc_red_url(raw_url: str | None) -> str | None:
     return None
 
 
+def _validate_unison_url(raw_url: str | None) -> str | None:
+    """Allow only https://unison.betterlyrics.org/... URLs (or safe relative paths)."""
+    if not raw_url:
+        return None
+    text = raw_url.strip()
+    if not text:
+        return None
+    if text.startswith("/"):
+        return urljoin(UNISON_BASE, text)
+    parsed = urlparse(text)
+    if parsed.scheme == "https" and parsed.netloc.lower() == "unison.betterlyrics.org":
+        return text
+    return None
+
+
+def extract_spotify_track_id(track_uri: str | None) -> str | None:
+    """Extract the bare Spotify track ID from a spotify:track:<id> URI."""
+    if not track_uri:
+        return None
+    match = _SPOTIFY_TRACK_ID_RE.match(track_uri.strip())
+    return match.group(1) if match else None
+
+
+def _map_unison_sync_type(
+    raw_sync: str | None,
+    raw_lyrics: str,
+) -> tuple[LyricsFormat, LyricsSyncType]:
+    """Map Unison syncType (richsync/linesync/plain) into OpenJam's format & syncType."""
+    normalized = (raw_sync or "").strip().lower()
+    hint: str | None = None
+    if normalized == "richsync":
+        hint = "word"
+    elif normalized == "linesync":
+        hint = "line"
+    return detect_format_and_sync(raw_lyrics, hint)
+
+
 def _duration_matches(candidate_sec: float | int | None, target_sec: float | None) -> bool:
     if not target_sec or target_sec <= 0:
         return True
@@ -318,7 +364,7 @@ def _duration_matches(candidate_sec: float | int | None, target_sec: float | Non
 
 
 class LyricsService:
-    """Host-side lyrics resolver with LRC.red -> Deezer ISRC -> LRCLib waterfall and LRU cache."""
+    """Host-side lyrics resolver with LRC.red -> Deezer ISRC -> Unison -> LRCLib waterfall and LRU cache."""
 
     def __init__(
         self,
@@ -339,6 +385,7 @@ class LyricsService:
         self._not_found_ttl_sec = not_found_ttl_sec
         self._error_ttl_sec = error_ttl_sec
         self._cache: OrderedDict[str, _CacheEntry] = OrderedDict()
+        self._unison_etags: OrderedDict[str, tuple[str, LyricsResult]] = OrderedDict()
         self._inflight: dict[str, asyncio.Task[LyricsResult]] = {}
 
     async def close(self) -> None:
@@ -499,18 +546,37 @@ class LyricsService:
                 elif best_plain is None:
                     best_plain = step2
 
-        # If LRC.red already gave us line-synced lyrics, stop here without calling LRCLib.
+        # Step 3: Unison (Better Lyrics crowdsourced database)
+        # Run on miss OR when LRC.red only had line-sync, to try upgrading to richsync (word-sync).
+        known_isrc = deezer_isrc or step1_isrc
+        step3, step3_err = await self._fetch_unison(
+            track_uri,
+            title,
+            artist,
+            duration_sec,
+            isrc=known_isrc,
+        )
+        had_network_error = had_network_error or step3_err
+        if step3 is not None:
+            if step3.syncType == "word":
+                return step3
+            if step3.syncType == "line" and best_line is None:
+                best_line = step3
+            elif best_plain is None:
+                best_plain = step3
+
+        # If LRC.red or Unison already gave us line-synced lyrics, stop here without calling LRCLib.
         if best_line is not None:
             return best_line
 
-        # Step 3: LRCLib Fallback
-        step3, step3_err = await self._fetch_lrclib(track_uri, title, artist, duration_sec)
-        had_network_error = had_network_error or step3_err
-        if step3 is not None:
-            if step3.syncType in ("word", "line"):
-                return step3
+        # Step 4: LRCLib Fallback
+        step4, step4_err = await self._fetch_lrclib(track_uri, title, artist, duration_sec)
+        had_network_error = had_network_error or step4_err
+        if step4 is not None:
+            if step4.syncType in ("word", "line"):
+                return step4
             if best_plain is None:
-                best_plain = step3
+                best_plain = step4
 
         if best_plain is not None:
             return best_plain
@@ -736,6 +802,205 @@ class LyricsService:
             ),
             False,
         )
+
+    def _put_unison_etag(self, etag_key: str, etag: str, result: LyricsResult) -> None:
+        self._unison_etags[etag_key] = (etag, result)
+        self._unison_etags.move_to_end(etag_key)
+        while len(self._unison_etags) > self._max_cache_entries:
+            self._unison_etags.popitem(last=False)
+
+    async def _fetch_unison(
+        self,
+        track_uri: str | None,
+        title: str,
+        artist: str,
+        duration_sec: float | None,
+        *,
+        isrc: str | None = None,
+    ) -> tuple[LyricsResult | None, bool]:
+        """Query Unison (?spotify= -> ?isrc= -> ?song=&artist=&duration=) with ETag caching."""
+        clean_song = clean_track_title(title)
+        primary = get_primary_artist(artist)
+        spotify_id = extract_spotify_track_id(track_uri)
+
+        attempts: list[tuple[str, dict[str, str]]] = []
+        if spotify_id:
+            attempts.append(("spotify", {"spotify": spotify_id}))
+        if isrc:
+            attempts.append(("isrc", {"isrc": isrc.strip().upper()}))
+        if clean_song and primary:
+            meta_params: dict[str, str] = {"song": clean_song, "artist": primary}
+            if duration_sec and duration_sec > 0:
+                meta_params["duration"] = str(round(duration_sec))
+            attempts.append(("meta", meta_params))
+
+        had_network_error = False
+        best_line: LyricsResult | None = None
+        best_plain: LyricsResult | None = None
+
+        for mode, params in attempts:
+            etag_key = f"{mode}:" + "&".join(f"{k}={v}" for k, v in sorted(params.items()))
+            cached_pair = self._unison_etags.get(etag_key)
+            headers: dict[str, str] = {
+                "User-Agent": USER_AGENT,
+                "Accept": "application/json",
+            }
+            if cached_pair is not None:
+                headers["If-None-Match"] = cached_pair[0]
+
+            res: httpx.Response | None = None
+            for attempt_idx in range(2):
+                try:
+                    res = await self._client.get(
+                        UNISON_LYRICS_URL,
+                        params=params,
+                        headers=headers,
+                    )
+                except Exception as exc:
+                    logger.debug("[Unison:%s] Network error for %r: %s", mode, title, exc)
+                    had_network_error = True
+                    res = None
+                    break
+
+                # Honor one short retry on BiniLink 503 LOOKUP_PENDING for Spotify ID lookups.
+                if res.status_code == 503 and mode == "spotify" and attempt_idx == 0:
+                    retry_after = UNISON_RETRY_DEFAULT_SEC
+                    raw_retry = res.headers.get("retry-after")
+                    if raw_retry:
+                        try:
+                            retry_after = float(raw_retry)
+                        except ValueError:
+                            retry_after = UNISON_RETRY_DEFAULT_SEC
+                    retry_after = max(0.1, min(UNISON_RETRY_MAX_SEC, retry_after))
+                    logger.debug(
+                        "[Unison:spotify] 503 LOOKUP_PENDING for %s; retrying in %.2fs",
+                        spotify_id,
+                        retry_after,
+                    )
+                    await asyncio.sleep(retry_after)
+                    continue
+                break
+
+            if res is None:
+                continue
+
+            if res.status_code == 304 and cached_pair is not None:
+                self._unison_etags.move_to_end(etag_key)
+                prev = cached_pair[1]
+                reused = LyricsResult(
+                    trackUri=track_uri,
+                    status=prev.status,
+                    data=prev.data,
+                    format=prev.format,
+                    syncType=prev.syncType,
+                    sourceLabel=prev.sourceLabel,
+                    sourceUrl=prev.sourceUrl,
+                    submitterName=prev.submitterName,
+                    submitterUrl=prev.submitterUrl,
+                    isrc=prev.isrc,
+                    updatedAt=int(time.time() * 1000),
+                )
+                if reused.syncType == "word":
+                    return reused, False
+                if reused.syncType == "line" and best_line is None:
+                    best_line = reused
+                elif best_plain is None:
+                    best_plain = reused
+                continue
+
+            if res.status_code in (400, 404):
+                continue
+            if res.status_code != 200:
+                if res.status_code >= 500 or res.status_code == 429:
+                    had_network_error = True
+                continue
+
+            try:
+                payload = res.json()
+            except Exception:
+                continue
+            if not isinstance(payload, dict) or not payload.get("success"):
+                continue
+
+            data = payload.get("data")
+            if not isinstance(data, dict):
+                continue
+
+            lyrics_text = str(data.get("lyrics") or "").strip()
+            if not lyrics_text:
+                continue
+
+            if mode == "meta":
+                cand_artist = str(data.get("artist") or "")
+                cand_song = str(data.get("song") or "")
+                if cand_artist and not (
+                    match_artist_strict(artist, cand_artist)
+                    or match_artist_strict(primary, cand_artist)
+                ):
+                    continue
+                if cand_song and not match_title_strict(clean_song, cand_song):
+                    continue
+
+            fmt, sync_type = _map_unison_sync_type(
+                str(data.get("syncType") or ""),
+                lyrics_text,
+            )
+
+            video_id = str(data.get("videoId") or "").strip()
+            source_url = (
+                _validate_unison_url(f"{UNISON_BASE}/song/{video_id}")
+                if video_id
+                else UNISON_BASE
+            ) or UNISON_BASE
+
+            submitter_name: str | None = None
+            submitter_url: str | None = None
+            raw_submitter = data.get("submitter")
+            if isinstance(raw_submitter, dict):
+                display_name = str(raw_submitter.get("displayName") or "").strip()
+                key_id = str(raw_submitter.get("keyId") or "").strip()
+                if display_name:
+                    submitter_name = display_name
+                    if key_id:
+                        submitter_url = _validate_unison_url(
+                            f"{UNISON_BASE}/curator/{key_id}"
+                        )
+
+            result_isrc = str(data.get("isrc") or isrc or "").strip().upper() or None
+            result = LyricsResult(
+                trackUri=track_uri,
+                status="ready",
+                data=lyrics_text,
+                format=fmt,
+                syncType=sync_type,
+                sourceLabel="Unison",
+                sourceUrl=source_url,
+                submitterName=submitter_name,
+                submitterUrl=submitter_url,
+                isrc=result_isrc,
+                updatedAt=int(time.time() * 1000),
+            )
+
+            etag = res.headers.get("etag")
+            if etag:
+                self._put_unison_etag(etag_key, etag.strip(), result)
+
+            logger.debug(
+                "[Unison:%s] Hit for %r by %r (sync=%s, matchedBy=%s)",
+                mode,
+                title,
+                artist,
+                sync_type,
+                data.get("matchedBy"),
+            )
+            if sync_type == "word":
+                return result, False
+            if sync_type == "line" and best_line is None:
+                best_line = result
+            elif best_plain is None:
+                best_plain = result
+
+        return (best_line or best_plain), had_network_error
 
     async def _fetch_lrclib(
         self,

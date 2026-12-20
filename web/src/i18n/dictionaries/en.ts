@@ -138,6 +138,8 @@ export const en = {
   lyricsNotFoundHint: "This track may be instrumental or not yet indexed.",
   lyricsError: "Could not load lyrics right now",
   lyricsProvidedBy: "Lyrics provided by",
+  lyricsFrom: "Lyrics from",
+  lyricsSubmittedBy: "submitted by",
   lyricsSyncWord: "Word Sync",
   lyricsSyncLine: "Synced",
   lyricsUnsyncedNotice: "Plain lyrics (not time-synced)",

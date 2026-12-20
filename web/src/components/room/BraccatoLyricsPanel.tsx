@@ -349,6 +349,78 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
         ? t("lyricsSyncLine")
         : null;
 
+  const isUnisonSource = lyrics?.sourceLabel === "Unison";
+
+  const renderAttribution = (className: string) => {
+    if (!lyrics?.sourceLabel) return null;
+    return (
+      <div className={className}>
+        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+          {isUnisonSource ? (
+            <>
+              {lyrics.sourceUrl ? (
+                <a
+                  href={lyrics.sourceUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold text-white/75 underline decoration-white/25 underline-offset-2 transition hover:text-white"
+                >
+                  <span>
+                    {t("lyricsFrom")} {lyrics.sourceLabel}
+                  </span>
+                  <ExternalLink className="h-2.5 w-2.5" />
+                </a>
+              ) : (
+                <span className="font-semibold text-white/75">
+                  {t("lyricsFrom")} {lyrics.sourceLabel}
+                </span>
+              )}
+              {lyrics.submitterName && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{t("lyricsSubmittedBy")}</span>
+                  {lyrics.submitterUrl ? (
+                    <a
+                      href={lyrics.submitterUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-semibold text-white/75 underline decoration-white/25 underline-offset-2 transition hover:text-white"
+                    >
+                      <span>{lyrics.submitterName}</span>
+                      <ExternalLink className="h-2.5 w-2.5" />
+                    </a>
+                  ) : (
+                    <span className="font-semibold text-white/75">{lyrics.submitterName}</span>
+                  )}
+                </>
+              )}
+            </>
+          ) : (
+            <>
+              <span>{t("lyricsProvidedBy")}</span>
+              {lyrics.sourceUrl ? (
+                <a
+                  href={lyrics.sourceUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold text-white/75 underline decoration-white/25 underline-offset-2 transition hover:text-white"
+                >
+                  <span>{lyrics.sourceLabel}</span>
+                  <ExternalLink className="h-2.5 w-2.5" />
+                </a>
+              ) : (
+                <span className="font-semibold text-white/75">{lyrics.sourceLabel}</span>
+              )}
+            </>
+          )}
+        </div>
+        {hasSyncedLyrics && isPrivileged && (
+          <span className="hidden shrink-0 text-white/40 sm:inline">{t("lyricsTapToSeek")}</span>
+        )}
+      </div>
+    );
+  };
+
   return (
     <GlassCard className="flex h-[560px] flex-col p-4 sm:p-5 lg:h-[620px]">
       {/* Header Bar */}
@@ -414,17 +486,22 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
             <span>{t("lyricsLoading")}</span>
           </div>
         ) : hasSyncedLyrics ? (
-          <braccato-lyrics
-            ref={lyricsElementRef}
-            className={`block h-full w-full select-none overflow-y-auto ${
-              isPrivileged ? "cursor-pointer" : "cursor-default"
-            }`}
-            style={{
-              display: "block",
-              height: "100%",
-              overflowY: "auto",
-            }}
-          />
+          <div className="flex h-full flex-col">
+            <braccato-lyrics
+              ref={lyricsElementRef}
+              className={`block min-h-0 flex-1 w-full select-none overflow-y-auto ${
+                isPrivileged ? "cursor-pointer" : "cursor-default"
+              }`}
+              style={{
+                display: "block",
+                height: "100%",
+                overflowY: "auto",
+              }}
+            />
+            {renderAttribution(
+              "mt-2 flex shrink-0 items-center justify-between gap-2 border-t border-white/10 pt-2.5 text-[11px] text-white/50"
+            )}
+          </div>
         ) : hasPlainLyrics ? (
           <div className="h-full overflow-y-auto px-3 py-4">
             <p className="mb-4 text-[11px] font-medium uppercase tracking-wider text-white/45">
@@ -439,6 +516,9 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
                 )
               )}
             </div>
+            {renderAttribution(
+              "mt-6 flex items-center justify-between gap-2 border-t border-white/10 pt-3 text-[11px] text-white/50"
+            )}
           </div>
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-white/55">
@@ -450,31 +530,6 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
           </div>
         )}
       </div>
-
-      {/* Footer: Attribution (required by LRC.red standards) & Seek Hint */}
-      {(hasSyncedLyrics || hasPlainLyrics) && lyrics?.sourceLabel && (
-        <div className="mt-2 flex items-center justify-between gap-2 border-t border-white/10 pt-2.5 text-[11px] text-white/50">
-          <div className="flex items-center gap-1.5">
-            <span>{t("lyricsProvidedBy")}</span>
-            {lyrics.sourceUrl ? (
-              <a
-                href={lyrics.sourceUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 font-semibold text-white/75 underline decoration-white/25 underline-offset-2 transition hover:text-white"
-              >
-                <span>{lyrics.sourceLabel}</span>
-                <ExternalLink className="h-2.5 w-2.5" />
-              </a>
-            ) : (
-              <span className="font-semibold text-white/75">{lyrics.sourceLabel}</span>
-            )}
-          </div>
-          {hasSyncedLyrics && isPrivileged && (
-            <span className="hidden text-white/40 sm:inline">{t("lyricsTapToSeek")}</span>
-          )}
-        </div>
-      )}
     </GlassCard>
   );
 });

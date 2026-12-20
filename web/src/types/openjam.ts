@@ -134,6 +134,8 @@ export interface LyricsState {
   syncType: LyricsSyncType;
   sourceLabel: string | null;
   sourceUrl: string | null;
+  submitterName?: string | null;
+  submitterUrl?: string | null;
   isrc: string | null;
   updatedAt: number;
 }

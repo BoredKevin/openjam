@@ -267,6 +267,8 @@ class LyricsState:
     syncType: Literal["word", "line", "none"] = "none"
     sourceLabel: str | None = None
     sourceUrl: str | None = None
+    submitterName: str | None = None
+    submitterUrl: str | None = None
     isrc: str | None = None
     updatedAt: int = field(default_factory=lambda: int(time.time() * 1000))
 
@@ -279,6 +281,8 @@ class LyricsState:
             "syncType": self.syncType,
             "sourceLabel": self.sourceLabel,
             "sourceUrl": self.sourceUrl,
+            "submitterName": self.submitterName,
+            "submitterUrl": self.submitterUrl,
             "isrc": self.isrc,
             "updatedAt": self.updatedAt,
         }
@@ -293,6 +297,8 @@ class LyricsState:
             syncType=data.get("syncType", "none"),
             sourceLabel=data.get("sourceLabel"),
             sourceUrl=data.get("sourceUrl"),
+            submitterName=data.get("submitterName"),
+            submitterUrl=data.get("submitterUrl"),
             isrc=data.get("isrc"),
             updatedAt=int(data.get("updatedAt") or int(time.time() * 1000)),
         )
