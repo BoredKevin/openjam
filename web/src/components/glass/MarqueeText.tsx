@@ -39,8 +39,8 @@ export const MarqueeText = memo(function MarqueeText({
   }, [text]);
 
   const isScrolling = overflowPx > 0;
-  // ~34px/s + brief pause at start/end
-  const durationSec = isScrolling ? Math.max(7, Math.min(20, (overflowPx + 48) / 30 + 3)) : 0;
+  // Gentle Apple Music pace (~15px/s) + comfortable initial readable pause
+  const durationSec = isScrolling ? Math.max(12, Math.min(32, (overflowPx + 64) / 15 + 4)) : 0;
 
   return (
     <div
@@ -67,8 +67,8 @@ export const MarqueeText = memo(function MarqueeText({
             } as React.CSSProperties
           }
         >
-          <span className="pr-12">{text}</span>
-          <span aria-hidden="true" className="pr-12">
+          <span className="pr-16">{text}</span>
+          <span aria-hidden="true" className="pr-16">
             {text}
           </span>
         </div>

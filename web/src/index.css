@@ -32,13 +32,15 @@
   background: rgba(255, 255, 255, 0.28);
 }
 
-/* Lyrics scrollbar: hidden at rest, only visible while actively scrolling */
+/* Lyrics scrollbar: completely hidden at rest, only visible while user is actively scrolling */
 .lyrics-scroll-auto {
-  scrollbar-width: thin;
+  scrollbar-width: none;
   scrollbar-color: transparent transparent;
 }
 .lyrics-scroll-auto::-webkit-scrollbar {
-  width: 4px;
+  width: 0px;
+  height: 0px;
+  background: transparent;
 }
 .lyrics-scroll-auto::-webkit-scrollbar-track {
   background: transparent;
@@ -46,13 +48,16 @@
 .lyrics-scroll-auto::-webkit-scrollbar-thumb {
   background-color: transparent;
   border-radius: 9999px;
-  transition: background-color 0.25s ease;
 }
 .lyrics-scroll-auto.is-scrolling {
-  scrollbar-color: rgba(255, 255, 255, 0.30) transparent;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.32) transparent;
+}
+.lyrics-scroll-auto.is-scrolling::-webkit-scrollbar {
+  width: 4px;
 }
 .lyrics-scroll-auto.is-scrolling::-webkit-scrollbar-thumb {
-  background-color: rgba(255, 255, 255, 0.30);
+  background-color: rgba(255, 255, 255, 0.32);
 }
 
 /* Apple Music-style marquee scroll for overflowing track titles & artists */
@@ -75,10 +80,10 @@
 
 @keyframes apple-marquee-scroll {
   0%,
-  16% {
+  24% {
     transform: translateX(0%);
   }
-  88%,
+  92%,
   100% {
     transform: translateX(-50%);
   }

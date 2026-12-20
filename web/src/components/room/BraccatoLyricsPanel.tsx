@@ -5,7 +5,7 @@ import "@braccato/core/element";
 import "@braccato/core/styles/variables.css";
 import "@braccato/core/styles/lyrics.css";
 import "@braccato/core/styles/instrumental.css";
-import { ExternalLink, Focus, Loader2, Music2 } from "lucide-react";
+import { ExternalLink, Loader2, Music2 } from "lucide-react";
 import { useT } from "../../i18n";
 import { coalesceSyllablesToWords } from "../../lib/lyricsCoalesce";
 import type { BraccatoLyricsElement } from "../../types/braccato";
@@ -100,6 +100,14 @@ blyrics-line-scroll-timing-function = cubic-bezier(0.22, 1, 0.36, 1);
   --blyrics-glow-color: color(display-p3 1 1 1 / 0.72);
   --blyrics-highlight-glow-radius-from: 0.95rem;
 }
+
+.blyrics-container {
+  scrollbar-width: none;
+}
+.blyrics-container::-webkit-scrollbar {
+  width: 0px;
+  height: 0px;
+}
 `;
 
 export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
@@ -129,14 +137,17 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
   onSeekRef.current = onSeek;
   isPrivilegedRef.current = isPrivileged;
 
+  const userScrollActiveUntilRef = useRef<number>(0);
+
   const markScrolling = () => {
+    userScrollActiveUntilRef.current = Date.now() + 1000;
     setIsScrolling(true);
     if (scrollIdleTimerRef.current !== null) {
       window.clearTimeout(scrollIdleTimerRef.current);
     }
     scrollIdleTimerRef.current = window.setTimeout(() => {
       setIsScrolling(false);
-    }, 900);
+    }, 800);
   };
 
   useEffect(() => {
@@ -332,16 +343,24 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
       }
     };
 
+    const handleScrollEvent = () => {
+      // Only extend scrollbar visibility during a user-initiated scroll gesture,
+      // ignoring Braccato's programmatic autoscroll ticks.
+      if (Date.now() <= userScrollActiveUntilRef.current) {
+        markScrolling();
+      }
+    };
+
     el.addEventListener("braccato:line-click", handleLineClick);
     el.addEventListener("wheel", markUserScrolled, { passive: true });
     el.addEventListener("touchmove", markUserScrolled, { passive: true });
-    el.addEventListener("scroll", markScrolling, { passive: true });
+    el.addEventListener("scroll", handleScrollEvent, { passive: true });
     el.addEventListener("keydown", handleKeyDown);
     return () => {
       el.removeEventListener("braccato:line-click", handleLineClick);
       el.removeEventListener("wheel", markUserScrolled);
       el.removeEventListener("touchmove", markUserScrolled);
-      el.removeEventListener("scroll", markScrolling);
+      el.removeEventListener("scroll", handleScrollEvent);
       el.removeEventListener("keydown", handleKeyDown);
     };
   }, [hasSyncedLyrics]);
@@ -461,7 +480,23 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
                     title={t("lyricsResumeAutoscroll")}
                     className="absolute left-1/2 top-2.5 z-20 flex h-10 w-10 -translate-x-1/2 items-center justify-center rounded-full bg-white/[0.22] text-white shadow-lg backdrop-blur-md transition hover:scale-105 hover:bg-white/[0.32] active:scale-95"
                   >
-                    <Focus className="h-5 w-5" />
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      className="h-5 w-5"
+                      aria-hidden="true"
+                    >
+                      <line x1="3" y1="12" x2="21" y2="12" />
+                      <polyline points="8 6 12 10 16 6" />
+                      <line x1="12" y1="2" x2="12" y2="10" />
+                      <polyline points="8 18 12 14 16 18" />
+                      <line x1="12" y1="22" x2="12" y2="14" />
+                    </svg>
                   </motion.button>
                 )}
               </AnimatePresence>
