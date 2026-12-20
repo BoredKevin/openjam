@@ -8,6 +8,7 @@ import { BraccatoLyricsPanel } from "./components/room/BraccatoLyricsPanel";
 import { HostControlDrawer } from "./components/room/HostControlDrawer";
 import { MiniPlayerHeader, NowPlayingArtwork, type LyricsOffsetProps } from "./components/room/NowPlayingHero";
 import { PlayerDock, type PlayerViewMode } from "./components/room/PlayerDock";
+import { MembersModal } from "./components/room/MembersModal";
 import { QrShareModal } from "./components/room/QrShareModal";
 import { QueueDrawer } from "./components/room/QueueDrawer";
 import { useT } from "./i18n";
@@ -142,6 +143,7 @@ export function App() {
   const [activeMode, setActiveMode] = useState<PlayerViewMode>("artwork");
   const [hostDrawerOpen, setHostDrawerOpen] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
+  const [membersOpen, setMembersOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const clientRef = useRef<HostClient | null>(null);
@@ -1018,7 +1020,12 @@ export function App() {
   );
 
   const displayRoomCode = snapshot?.roomCode ?? session?.code ?? null;
-  const activeMemberCount = snapshot ? Object.keys(snapshot.members).length : 1;
+  const activeMemberCount = snapshot
+    ? Math.max(
+        1,
+        Object.values(snapshot.members).filter((m) => !m.isBanned && m.isOnline !== false).length
+      )
+    : 1;
   const isPrivileged = session?.role === "host" || session?.role === "cohost";
   const selfMember = session && snapshot ? snapshot.members[session.memberId] : undefined;
   const isMuted = Boolean(selfMember?.isMuted);
@@ -1133,6 +1140,7 @@ export function App() {
       <AmbientBackdrop
         albumArtUrl={snapshot?.nowPlaying.albumArtUrl ?? null}
         seed={snapshot?.nowPlaying.title ?? snapshot?.roomName}
+        active={Boolean(session && snapshot)}
         landscapeArtBleed={Boolean(session && snapshot && isWideSplit)}
       />
 
@@ -1178,10 +1186,16 @@ export function App() {
                 }`}
               />
               {snapshot && (
-                <span className="inline-flex shrink-0 items-center gap-1 text-white/65">
+                <button
+                  type="button"
+                  onClick={() => setMembersOpen(true)}
+                  aria-label={t("membersTitle")}
+                  title={t("membersTitle")}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/[0.12] px-2 py-0.5 text-white/80 backdrop-blur-md transition hover:bg-white/[0.22] hover:text-white active:scale-95"
+                >
                   <Users className="h-3.5 w-3.5" />
-                  <span className="tabular-nums">{activeMemberCount}</span>
-                </span>
+                  <span className="tabular-nums font-medium">{activeMemberCount}</span>
+                </button>
               )}
             </div>
 
@@ -1251,6 +1265,7 @@ export function App() {
                   <NowPlayingArtwork
                     nowPlaying={snapshot.nowPlaying}
                     compact={isCompactHeight}
+                    hideArtwork={isCompactHeight}
                     lyricsOffset={
                       effectiveDockMode === "lyrics" ? lyricsOffsetControl : null
                     }
@@ -1275,16 +1290,14 @@ export function App() {
                 </div>
 
                 <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-                  <AnimatePresence mode="wait" initial={false}>
-                    {effectiveDockMode === "queue" ? (
-                      <motion.div
-                        key="landscape-queue"
-                        initial={{ opacity: 0, y: 12 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        exit={{ opacity: 0, y: -10 }}
-                        transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-                        className="flex min-h-0 flex-1 flex-col"
-                      >
+                  {effectiveDockMode === "queue" ? (
+                    <motion.div
+                      key="landscape-queue"
+                      initial={{ opacity: 0, y: 10 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                      className="flex min-h-0 flex-1 flex-col"
+                    >
                         <QueueDrawer
                           queue={snapshot.queue}
                           autoplayPreview={snapshot.autoplayPreview ?? []}
@@ -1308,10 +1321,9 @@ export function App() {
                     ) : (
                       <motion.div
                         key="landscape-lyrics"
-                        initial={{ opacity: 0, y: 12 }}
+                        initial={{ opacity: 0, y: 10 }}
                         animate={{ opacity: 1, y: 0 }}
-                        exit={{ opacity: 0, y: -10 }}
-                        transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+                        transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
                         className="flex min-h-0 flex-1 flex-col"
                       >
                         <BraccatoLyricsPanel
@@ -1329,32 +1341,28 @@ export function App() {
                         />
                       </motion.div>
                     )}
-                  </AnimatePresence>
                 </div>
               </main>
             ) : (
               /* Portrait Mobile Full-Bleed Layout: Smooth Page Transitions Above a Stationary PlayerDock */
               <main className="mx-auto flex min-h-0 w-full max-w-[440px] flex-1 flex-col">
                 <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-                  <AnimatePresence mode="wait" initial={false}>
-                    {activeMode === "artwork" ? (
-                      <motion.div
-                        key="portrait-artwork"
-                        initial={{ opacity: 0, scale: 0.97, y: 10 }}
-                        animate={{ opacity: 1, scale: 1, y: 0 }}
-                        exit={{ opacity: 0, scale: 0.97, y: -10 }}
-                        transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
-                        className="flex min-h-0 flex-1 flex-col justify-center pb-3"
-                      >
+                  {activeMode === "artwork" ? (
+                    <motion.div
+                      key="portrait-artwork"
+                      initial={{ opacity: 0, scale: 0.98, y: 8 }}
+                      animate={{ opacity: 1, scale: 1, y: 0 }}
+                      transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                      className="flex min-h-0 flex-1 flex-col justify-center pb-3"
+                    >
                         <NowPlayingArtwork nowPlaying={snapshot.nowPlaying} />
                       </motion.div>
                     ) : activeMode === "lyrics" ? (
                       <motion.div
                         key="portrait-lyrics"
-                        initial={{ opacity: 0, y: 14 }}
+                        initial={{ opacity: 0, y: 10 }}
                         animate={{ opacity: 1, y: 0 }}
-                        exit={{ opacity: 0, y: -10 }}
-                        transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+                        transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
                         className="flex min-h-0 flex-1 flex-col"
                       >
                         <MiniPlayerHeader
@@ -1380,10 +1388,9 @@ export function App() {
                     ) : (
                       <motion.div
                         key="portrait-queue"
-                        initial={{ opacity: 0, y: 14 }}
+                        initial={{ opacity: 0, y: 10 }}
                         animate={{ opacity: 1, y: 0 }}
-                        exit={{ opacity: 0, y: -10 }}
-                        transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+                        transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
                         className="flex min-h-0 flex-1 flex-col"
                       >
                         <MiniPlayerHeader
@@ -1411,7 +1418,6 @@ export function App() {
                         />
                       </motion.div>
                     )}
-                  </AnimatePresence>
                 </div>
 
                 {/* Single Stationary PlayerDock pinned at bottom across Artwork, Lyrics, and Queue */}
@@ -1616,6 +1622,13 @@ export function App() {
                 onClose={() => setQrOpen(false)}
                 roomCode={displayRoomCode}
                 roomName={snapshot.roomName}
+              />
+              <MembersModal
+                open={membersOpen}
+                onClose={() => setMembersOpen(false)}
+                members={snapshot.members}
+                currentMemberId={session.memberId}
+                skipVotes={snapshot.nowPlaying.skipVotes}
               />
             </>
           )}
