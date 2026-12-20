@@ -55,6 +55,19 @@ class SSEBroadcaster:
     def unsubscribe_ws(self, ws: WebSocket) -> None:
         self._ws_subscribers.pop(ws, None)
 
+    def active_member_ids(self) -> set[str]:
+        ids: set[str] = set()
+        for mid in self._subscribers.values():
+            if mid:
+                ids.add(mid)
+        for mid in self._ws_subscribers.values():
+            if mid:
+                ids.add(mid)
+        return ids
+
+    def has_active_connection(self, member_id: str) -> bool:
+        return member_id in self.active_member_ids()
+
     async def broadcast(self, event: str, data: Any) -> None:
         encoded = json.dumps(data)
         payload = f"event: {event}\ndata: {encoded}\n\n"
@@ -312,8 +325,40 @@ def create_app(
     app.state.spotify = spotify_svc
     app.state.lyrics = lyrics_svc
 
+    presence_sweep_task: asyncio.Task[None] | None = None
+
+    async def _presence_sweep_loop() -> None:
+        while True:
+            try:
+                await asyncio.sleep(30.0)
+                pruned, members_changed, votes_changed = room_state.prune_stale_members(
+                    broadcaster.active_member_ids()
+                )
+                if pruned or members_changed:
+                    await broadcaster.broadcast(
+                        "members_updated", room_state.snapshot()["members"]
+                    )
+                if votes_changed:
+                    await broadcaster.broadcast(
+                        "now_playing", room_state.nowPlaying.to_dict()
+                    )
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.debug("Presence sweep error: %s", exc)
+
+    @app.on_event("startup")
+    async def _start_presence_sweep() -> None:
+        nonlocal presence_sweep_task
+        if presence_sweep_task is None or presence_sweep_task.done():
+            presence_sweep_task = asyncio.create_task(_presence_sweep_loop())
+
     @app.on_event("shutdown")
     async def _shutdown_lyrics() -> None:
+        nonlocal presence_sweep_task
+        if presence_sweep_task is not None:
+            presence_sweep_task.cancel()
+            presence_sweep_task = None
         for task in list(lyrics_tasks):
             task.cancel()
         lyrics_tasks.clear()
@@ -419,6 +464,8 @@ def create_app(
             return
         await ws.accept()
         broadcaster.subscribe_ws(ws, member.memberId)
+        if room_state.mark_member_connected(member.memberId):
+            await broadcaster.broadcast("members_updated", room_state.snapshot()["members"])
         try:
             await ws.send_text(
                 json.dumps({"event": "snapshot", "data": room_state.snapshot(member)})
@@ -426,12 +473,18 @@ def create_app(
             while True:
                 try:
                     await asyncio.wait_for(ws.receive_text(), timeout=25.0)
+                    member.lastSeenAt = time.time()
                 except TimeoutError:
                     await ws.send_text(json.dumps({"event": "ping", "data": None}))
         except (WebSocketDisconnect, Exception):
             pass
         finally:
             broadcaster.unsubscribe_ws(ws)
+            if not broadcaster.has_active_connection(member.memberId):
+                if room_state.mark_member_disconnected(member.memberId):
+                    await broadcaster.broadcast(
+                        "members_updated", room_state.snapshot()["members"]
+                    )
 
     @app.get("/api/events")
     async def events(
@@ -439,6 +492,8 @@ def create_app(
         member: Member = Depends(_extract_member),
     ) -> StreamingResponse:
         q = broadcaster.subscribe(member.memberId)
+        if room_state.mark_member_connected(member.memberId):
+            await broadcaster.broadcast("members_updated", room_state.snapshot()["members"])
 
         async def event_stream() -> AsyncGenerator[str, None]:
             try:
@@ -453,9 +508,15 @@ def create_app(
                         msg = await asyncio.wait_for(q.get(), timeout=20.0)
                         yield msg
                     except TimeoutError:
+                        member.lastSeenAt = time.time()
                         yield ": keepalive\n\n"
             finally:
                 broadcaster.unsubscribe(q)
+                if not broadcaster.has_active_connection(member.memberId):
+                    if room_state.mark_member_disconnected(member.memberId):
+                        await broadcaster.broadcast(
+                            "members_updated", room_state.snapshot()["members"]
+                        )
 
         return StreamingResponse(
             event_stream(),

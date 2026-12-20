@@ -32,6 +32,7 @@ AVATAR_COLORS = (
 PIN_MAX_ATTEMPTS = 5
 PIN_LOCKOUT_SEC = 300
 DEFAULT_HANDOFF_TTL_SEC = 300
+STALE_GUEST_GRACE_SEC = 120.0
 
 
 def _generate_pin() -> str:
@@ -100,7 +101,9 @@ class Member:
     role: Role = "guest"
     isBanned: bool = False
     isMuted: bool = False
+    isOnline: bool = True
     lastSeenAt: float = field(default_factory=time.time)
+    disconnectedAt: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -110,6 +113,7 @@ class Member:
             "role": self.role,
             "isBanned": self.isBanned,
             "isMuted": self.isMuted,
+            "isOnline": self.isOnline,
             "lastSeenAt": self.lastSeenAt,
         }
 
@@ -122,7 +126,13 @@ class Member:
             role=data.get("role", "guest"),
             isBanned=bool(data.get("isBanned", False)),
             isMuted=bool(data.get("isMuted", False)),
+            isOnline=bool(data.get("isOnline", True)),
             lastSeenAt=float(data.get("lastSeenAt", time.time())),
+            disconnectedAt=(
+                float(data["disconnectedAt"])
+                if data.get("disconnectedAt") is not None
+                else None
+            ),
         )
 
 
@@ -472,7 +482,86 @@ class RoomState:
         return member.role in ("host", "cohost")
 
     def active_member_count(self) -> int:
+        online = sum(1 for m in self.members.values() if not m.isBanned and m.isOnline)
+        if online > 0:
+            return online
         return sum(1 for m in self.members.values() if not m.isBanned)
+
+    def mark_member_connected(self, member_id: str, now: float | None = None) -> bool:
+        member = self.members.get(member_id)
+        if member is None or member.isBanned:
+            return False
+        ts = now if now is not None else time.time()
+        changed = not member.isOnline
+        member.isOnline = True
+        member.disconnectedAt = None
+        member.lastSeenAt = ts
+        return changed
+
+    def mark_member_disconnected(self, member_id: str, now: float | None = None) -> bool:
+        member = self.members.get(member_id)
+        if member is None or member.isBanned:
+            return False
+        ts = now if now is not None else time.time()
+        changed = member.isOnline
+        member.isOnline = False
+        if member.disconnectedAt is None:
+            member.disconnectedAt = ts
+        member.lastSeenAt = ts
+        return changed
+
+    def prune_stale_members(
+        self,
+        active_member_ids: set[str],
+        *,
+        grace_sec: float = STALE_GUEST_GRACE_SEC,
+        now: float | None = None,
+    ) -> tuple[list[str], bool, bool]:
+        """Reconcile presence against live WS/SSE connections and prune AFK guests.
+
+        Returns (pruned_member_ids, members_changed, skip_votes_changed).
+        Queued tracks submitted by pruned guests are preserved.
+        """
+        ts = now if now is not None else time.time()
+        pruned: list[str] = []
+        members_changed = False
+        votes_changed = False
+
+        for member_id, member in list(self.members.items()):
+            if member.isBanned:
+                continue
+            if member_id in active_member_ids:
+                if not member.isOnline or member.disconnectedAt is not None:
+                    member.isOnline = True
+                    member.disconnectedAt = None
+                    members_changed = True
+                member.lastSeenAt = ts
+                continue
+
+            # No live WS/SSE connection for this member.
+            if member.disconnectedAt is None:
+                if ts - member.lastSeenAt >= grace_sec:
+                    member.disconnectedAt = member.lastSeenAt
+                    if member.isOnline:
+                        member.isOnline = False
+                        members_changed = True
+                else:
+                    continue
+            elif member.isOnline:
+                member.isOnline = False
+                members_changed = True
+
+            if member.role == "guest" and (ts - member.disconnectedAt) >= grace_sec:
+                self.members.pop(member_id, None)
+                pruned.append(member_id)
+                members_changed = True
+                if member_id in self.nowPlaying.skipVotes:
+                    self.nowPlaying.skipVotes = [
+                        v for v in self.nowPlaying.skipVotes if v != member_id
+                    ]
+                    votes_changed = True
+
+        return pruned, members_changed, votes_changed
 
     def guest_queued_count(self, member_id: str) -> int:
         """Count all active tracks (pending, queued, and JIT-locked) owned by member_id."""

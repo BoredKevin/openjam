@@ -22,6 +22,7 @@ export interface Member {
   role: Role;
   isBanned: boolean;
   isMuted?: boolean;
+  isOnline?: boolean;
   lastSeenAt: number;
 }
 
