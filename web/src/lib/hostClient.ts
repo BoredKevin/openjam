@@ -1,4 +1,5 @@
 import type {
+  BanRecord,
   ConnectionStatus,
   Device,
   DevicePayload,
@@ -7,6 +8,7 @@ import type {
   HostTransferredPayload,
   LyricsState,
   Member,
+  MemberRemovedPayload,
   NowPlaying,
   Permissions,
   QueueItem,
@@ -19,6 +21,33 @@ import type {
 } from "../types/openjam";
 
 const SESSION_KEY = "openjam_session_v1";
+const DEVICE_ID_KEY = "openjam_device_id_v1";
+
+export function getOrCreateDeviceId(): string {
+  try {
+    const existing = localStorage.getItem(DEVICE_ID_KEY)?.trim();
+    if (existing && existing.length >= 8) return existing;
+  } catch {
+    // ignore storage errors
+  }
+  let generated = "";
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      generated = crypto.randomUUID();
+    }
+  } catch {
+    // ignore
+  }
+  if (!generated) {
+    generated = `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  }
+  try {
+    localStorage.setItem(DEVICE_ID_KEY, generated);
+  } catch {
+    // ignore
+  }
+  return generated;
+}
 const TUNNEL_URL_REGEX = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/;
 const LOCAL_URL_REGEX = /^http:\/\/(127\.0\.0\.1|localhost):\d+$/;
 
@@ -148,6 +177,8 @@ export interface SSEHandlers {
   onDeviceUpdated: (device: DevicePayload) => void;
   onHostTransferred?: (payload: HostTransferredPayload) => void;
   onHostMigrated?: (payload: HostMigratedPayload) => void;
+  onMemberRemoved?: (payload: MemberRemovedPayload) => void;
+  onBansUpdated?: (bans: BanRecord[]) => void;
   onAuthExpired?: () => void;
   onStatusChange: (status: ConnectionStatus) => void;
 }
@@ -269,7 +300,7 @@ export class HostClient {
   }> {
     return this.request(
       "/api/join",
-      { method: "POST", body: JSON.stringify({ displayName }) },
+      { method: "POST", body: JSON.stringify({ displayName, deviceId: getOrCreateDeviceId() }) },
       false
     );
   }
@@ -417,11 +448,32 @@ export class HostClient {
 
   async manageMember(
     memberId: string,
-    action: "promote" | "demote" | "kick" | "ban" | "mute" | "unmute"
-  ): Promise<{ ok: boolean; members: Record<string, Member> }> {
+    action: "promote" | "demote" | "kick" | "ban" | "mute" | "unmute",
+    options?: { reason?: string; banIp?: boolean }
+  ): Promise<{ ok: boolean; members: Record<string, Member>; bans?: BanRecord[] }> {
+    const body =
+      options && (options.reason !== undefined || options.banIp !== undefined)
+        ? JSON.stringify({
+            reason: options.reason ?? "",
+            banIp: Boolean(options.banIp),
+          })
+        : undefined;
     return this.request(`/api/members/${encodeURIComponent(memberId)}/${action}`, {
       method: "POST",
+      body,
     });
+  }
+
+  async getBans(): Promise<{ bans: BanRecord[] }> {
+    return this.request<{ bans: BanRecord[] }>("/api/bans", { method: "GET", cache: "no-store" }, true);
+  }
+
+  async deleteBan(banId: string): Promise<{ ok: boolean; bans: BanRecord[] }> {
+    return this.request<{ ok: boolean; bans: BanRecord[] }>(
+      `/api/bans/${encodeURIComponent(banId)}`,
+      { method: "DELETE" },
+      true
+    );
   }
 
   subscribe(handlers: SSEHandlers): () => void {
@@ -462,6 +514,17 @@ export class HostClient {
           break;
         case "host_migrated":
           handlers.onHostMigrated?.(data as HostMigratedPayload);
+          break;
+        case "member_removed":
+          closed = true;
+          ws?.close();
+          source?.close();
+          handlers.onMemberRemoved?.(data as MemberRemovedPayload);
+          break;
+        case "bans_updated":
+          if (Array.isArray(data)) {
+            handlers.onBansUpdated?.(data as BanRecord[]);
+          }
           break;
         default:
           break;
@@ -511,6 +574,14 @@ export class HostClient {
         handlers.onHostTransferred?.(d)
       );
       bindJson<HostMigratedPayload>("host_migrated", (d) => handlers.onHostMigrated?.(d));
+      bindJson<MemberRemovedPayload>("member_removed", (d) => {
+        closed = true;
+        source?.close();
+        handlers.onMemberRemoved?.(d);
+      });
+      bindJson<BanRecord[]>("bans_updated", (d) => {
+        if (Array.isArray(d)) handlers.onBansUpdated?.(d);
+      });
 
       source.onerror = () => {
         source?.close();

@@ -15,6 +15,21 @@ export interface Permissions {
   maxQueuedPerGuest: number;
 }
 
+export interface BanRecord {
+  banId: string;
+  displayName: string;
+  reason: string;
+  bannedBy: string;
+  bannedAt: number;
+  banIp: boolean;
+}
+
+export interface MemberRemovedPayload {
+  action: "kick" | "ban";
+  reason: string;
+  roomName?: string;
+}
+
 export interface Member {
   memberId: string;
   displayName: string;
