@@ -1,4 +1,4 @@
-"""Unit tests for the host-side LRC.red / Deezer ISRC / LRCLib lyrics engine."""
+"""Unit tests for the host-side BiniLink ISRC / LRC.red / Unison / LRCLib lyrics engine."""
 
 from __future__ import annotations
 
@@ -51,27 +51,13 @@ def test_detect_format_and_sync() -> None:
     assert detect_format_and_sync("Just plain text\nLine two") == ("plain", "none")
 
 
-def test_lrc_red_search_short_circuits_and_sends_user_agent() -> None:
+def test_binilink_isrc_to_lrc_red_short_circuits_and_sends_user_agent() -> None:
     calls: list[tuple[str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append((str(request.url), request.headers.get("user-agent", "")))
-        if request.url.host == "lrc.red" and request.url.path == "/api/v1":
-            return httpx.Response(
-                200,
-                json={
-                    "results": [
-                        {
-                            "artist_name": "The Weeknd",
-                            "track_name": "Blinding Lights",
-                            "duration": 200,
-                            "timing_type": "word",
-                            "isrc": "USUG11904206",
-                            "lyricsUrl": "https://lrc.red/s/USUG11904206.ttml",
-                        }
-                    ]
-                },
-            )
+        if request.url.host == "link.binimum.org" and request.url.path == "/api/v1/resolve/spotify/0VjIjW4GlUZAMYd2vXMi3b":
+            return httpx.Response(200, json={"isrc": "USUG11904206", "spotify": "0VjIjW4GlUZAMYd2vXMi3b"})
         if request.url.host == "lrc.red" and request.url.path == "/s/USUG11904206.ttml":
             return httpx.Response(200, text=SAMPLE_WORD_TTML)
         raise AssertionError(f"Unexpected outbound call: {request.url}")
@@ -100,28 +86,15 @@ def test_lrc_red_search_short_circuits_and_sends_user_agent() -> None:
     asyncio.run(run())
 
 
-def test_deezer_duration_guard_rejects_mismatch_and_falls_back_to_lrclib() -> None:
+def test_binilink_miss_falls_back_through_lrc_red_unison_to_lrclib() -> None:
     calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request.url.host)
+        if request.url.host == "link.binimum.org":
+            return httpx.Response(404, json={"detail": "Not found"})
         if request.url.host == "lrc.red" and request.url.path == "/api/v1":
             return httpx.Response(200, json={"results": []})
-        if request.url.host == "api.deezer.com":
-            # Candidate duration is 90s off from target 210s -> must be rejected by ±7s guard!
-            return httpx.Response(
-                200,
-                json={
-                    "data": [
-                        {
-                            "title": "Test Song",
-                            "artist": {"name": "Test Artist"},
-                            "duration": 120,
-                            "isrc": "USWRONG12345",
-                        }
-                    ]
-                },
-            )
         if request.url.host == "unison.betterlyrics.org":
             return httpx.Response(404, json={"success": False, "code": "NOT_FOUND"})
         if request.url.host == "lrclib.net":
@@ -141,7 +114,7 @@ def test_deezer_duration_guard_rejects_mismatch_and_falls_back_to_lrclib() -> No
         svc = LyricsService(http_client=client)
         try:
             res = await svc.resolve(
-                track_uri="spotify:track:test123",
+                track_uri="spotify:track:0VjIjW4GlUZAMYd2vXMi3b",
                 title="Test Song",
                 artist="Test Artist",
                 duration_ms=210_000,
@@ -150,7 +123,7 @@ def test_deezer_duration_guard_rejects_mismatch_and_falls_back_to_lrclib() -> No
             assert res.format == "lrc"
             assert res.syncType == "line"
             assert res.sourceLabel == "LRCLib"
-            # Verify we never fetched the wrong Deezer ISRC from lrc.red/s/...
+            assert "api.deezer.com" not in calls
             assert calls.count("lrc.red") == 1
         finally:
             await client.aclose()
@@ -164,11 +137,11 @@ def test_single_flight_coalescing_and_negative_cache() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         nonlocal search_hits
         await asyncio.sleep(0.02)
+        if request.url.host == "link.binimum.org":
+            return httpx.Response(404, json={"detail": "not found"})
         if request.url.host == "lrc.red":
             search_hits += 1
             return httpx.Response(200, json={"results": []})
-        if request.url.host == "api.deezer.com":
-            return httpx.Response(200, json={"data": []})
         return httpx.Response(404, text=json.dumps({"message": "not found"}))
 
     async def run() -> None:
@@ -211,6 +184,8 @@ def test_unison_upgrades_lrc_red_line_sync_to_word_sync_with_attribution() -> No
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(f"{request.url.host}{request.url.path}?{request.url.query.decode()}")
+        if request.url.host == "link.binimum.org":
+            return httpx.Response(404, json={"detail": "not found"})
         if request.url.host == "lrc.red" and request.url.path == "/api/v1":
             return httpx.Response(
                 200,
@@ -232,8 +207,6 @@ def test_unison_upgrades_lrc_red_line_sync_to_word_sync_with_attribution() -> No
                 200,
                 text='<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="00:01.000" end="00:03.000">Hello</p></div></body></tt>',
             )
-        if request.url.host == "api.deezer.com":
-            return httpx.Response(200, json={"data": []})
         if request.url.host == "unison.betterlyrics.org" and request.url.path == "/lyrics":
             assert request.headers.get("user-agent") == USER_AGENT
             assert request.url.params.get("spotify") == "abc123XYZ"
@@ -292,10 +265,10 @@ def test_unison_503_lookup_pending_retries_once_and_etag_304_reuses_cache() -> N
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal unison_attempts, saw_if_none_match
+        if request.url.host == "link.binimum.org":
+            return httpx.Response(404, json={"detail": "not found"})
         if request.url.host == "lrc.red":
             return httpx.Response(200, json={"results": []})
-        if request.url.host == "api.deezer.com":
-            return httpx.Response(200, json={"data": []})
         if request.url.host == "unison.betterlyrics.org" and request.url.path == "/lyrics":
             unison_attempts += 1
             if unison_attempts == 1:

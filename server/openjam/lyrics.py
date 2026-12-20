@@ -1,4 +1,4 @@
-"""Host-side lyrics resolution engine powered by LRC.red, Deezer ISRC bridge, Unison, and LRCLib.
+"""Host-side lyrics resolution engine powered by BiniLink ISRC bridge, LRC.red, Unison, and LRCLib.
 
 Runs exclusively on the OpenJam host machine so lyrics are fetched at most once
 per track, cached in a bounded LRU cache (including negative caching), and
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import time
 from collections import OrderedDict
@@ -26,10 +27,12 @@ LyricsFormat = Literal["ttml", "lrc", "plain"]
 LyricsSyncType = Literal["word", "line", "none"]
 LyricsStatus = Literal["idle", "loading", "ready", "not_found", "error"]
 
-USER_AGENT = f"OpenJam/{__version__} (+https://jam.bkev.in; abuse@boredkevin.com)"
+USER_AGENT = f"OpenJam/{__version__} (+https://github.com/BoredKevin/openjam)"
+BINILINK_BASE_URL = os.environ.get("OPENJAM_BINILINK_BASE_URL", "https://link.binimum.org").rstrip("/")
+BINILINK_RETRY_DEFAULT_SEC = 1.0
+BINILINK_RETRY_MAX_SEC = 2.0
 LRC_RED_BASE = "https://lrc.red"
 LRC_RED_SEARCH_URL = "https://lrc.red/api/v1"
-DEEZER_SEARCH_URL = "https://api.deezer.com/search"
 UNISON_BASE = "https://unison.betterlyrics.org"
 UNISON_LYRICS_URL = f"{UNISON_BASE}/lyrics"
 LRCLIB_GET_URL = "https://lrclib.net/api/get"
@@ -100,6 +103,7 @@ _LRC_LINE_RE = re.compile(r"\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]")
 _LRC_WORD_RE = re.compile(r"<\d{1,2}:\d{2}(?:[.:]\d{1,3})?>")
 _TTML_SPAN_BEGIN_RE = re.compile(r"<span\b[^>]*\bbegin=", re.IGNORECASE)
 _SPOTIFY_TRACK_ID_RE = re.compile(r"^spotify:track:([A-Za-z0-9]+)$")
+_ISRC_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$")
 
 
 @dataclass
@@ -364,7 +368,7 @@ def _duration_matches(candidate_sec: float | int | None, target_sec: float | Non
 
 
 class LyricsService:
-    """Host-side lyrics resolver with LRC.red -> Deezer ISRC -> Unison -> LRCLib waterfall and LRU cache."""
+    """Host-side lyrics resolver with BiniLink ISRC -> LRC.red -> Unison -> LRCLib waterfall and LRU cache."""
 
     def __init__(
         self,
@@ -374,6 +378,8 @@ class LyricsService:
         not_found_ttl_sec: float = DEFAULT_NOT_FOUND_TTL_SEC,
         error_ttl_sec: float = DEFAULT_ERROR_TTL_SEC,
         timeout_sec: float = DEFAULT_REQUEST_TIMEOUT_SEC,
+        binilink_base_url: str | None = None,
+        binilink_token: str | None = None,
     ) -> None:
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(
@@ -384,7 +390,14 @@ class LyricsService:
         self._max_cache_entries = max(1, max_cache_entries)
         self._not_found_ttl_sec = not_found_ttl_sec
         self._error_ttl_sec = error_ttl_sec
+        self._binilink_base_url = (binilink_base_url or BINILINK_BASE_URL).rstrip("/")
+        self._binilink_token = (
+            binilink_token
+            if binilink_token is not None
+            else os.environ.get("OPENJAM_BINILINK_TOKEN", "").strip() or None
+        )
         self._cache: OrderedDict[str, _CacheEntry] = OrderedDict()
+        self._binilink_isrcs: OrderedDict[str, str | None] = OrderedDict()
         self._unison_etags: OrderedDict[str, tuple[str, LyricsResult]] = OrderedDict()
         self._inflight: dict[str, asyncio.Task[LyricsResult]] = {}
 
@@ -509,61 +522,84 @@ class LyricsService:
         artist: str,
         duration_sec: float | None,
     ) -> LyricsResult:
-        """Execute the 3-step host waterfall: LRC.red search -> Deezer ISRC -> LRCLib."""
+        """Execute host lyrics waterfall:
+        1) BiniLink Spotify ID -> ISRC
+        2) Direct ISRC lookup on LRC.red, then Unison
+        3) Metadata fallback on LRC.red search -> Unison -> LRCLib
+        """
         best_line: LyricsResult | None = None
         best_plain: LyricsResult | None = None
         tried_isrcs: set[str] = set()
         had_network_error = False
 
-        # Step 1: LRC.red Single-Query Search
-        step1, step1_isrc, step1_err = await self._fetch_lrc_red_search(
+        # Step 1: BiniLink Spotify Track ID -> Verified ISRC
+        binilink_isrc, binilink_err = await self._fetch_binilink_isrc(track_uri)
+        had_network_error = had_network_error or binilink_err
+
+        # Step 2: Direct ISRC lookups — LRC.red first, then Unison
+        if binilink_isrc:
+            tried_isrcs.add(binilink_isrc)
+            lrc_direct, lrc_direct_err = await self._fetch_lrc_red_by_isrc(
+                track_uri, binilink_isrc
+            )
+            had_network_error = had_network_error or lrc_direct_err
+            if lrc_direct is not None:
+                if lrc_direct.syncType == "word":
+                    return lrc_direct
+                if lrc_direct.syncType == "line":
+                    best_line = lrc_direct
+                elif best_plain is None:
+                    best_plain = lrc_direct
+
+            unison_direct, unison_direct_err = await self._fetch_unison(
+                track_uri,
+                title,
+                artist,
+                duration_sec,
+                isrc=binilink_isrc,
+                include_spotify=False,
+                include_meta=False,
+            )
+            had_network_error = had_network_error or unison_direct_err
+            if unison_direct is not None:
+                if unison_direct.syncType == "word":
+                    return unison_direct
+                if unison_direct.syncType == "line" and best_line is None:
+                    best_line = unison_direct
+                elif best_plain is None:
+                    best_plain = unison_direct
+
+        # Step 3: Metadata fallback when BiniLink missed or ISRC did not yield word-sync
+        search_res, search_isrc, search_err = await self._fetch_lrc_red_search(
             track_uri, title, artist, duration_sec
         )
-        if step1_isrc:
-            tried_isrcs.add(step1_isrc)
-        had_network_error = had_network_error or step1_err
-        if step1 is not None:
-            if step1.syncType == "word":
-                return step1
-            if step1.syncType == "line":
-                best_line = step1
+        had_network_error = had_network_error or search_err
+        if search_res is not None:
+            if search_res.syncType == "word":
+                return search_res
+            if search_res.syncType == "line" and best_line is None:
+                best_line = search_res
             elif best_plain is None:
-                best_plain = step1
+                best_plain = search_res
 
-        # Step 2: Deezer ISRC Bridge -> LRC.red Direct TTML
-        # Run if we don't have word-synced lyrics yet (can upgrade a miss or line-sync to word-sync).
-        deezer_isrc, deezer_err = await self._fetch_deezer_isrc(title, artist, duration_sec)
-        had_network_error = had_network_error or deezer_err
-        if deezer_isrc and deezer_isrc not in tried_isrcs:
-            tried_isrcs.add(deezer_isrc)
-            step2, step2_err = await self._fetch_lrc_red_by_isrc(track_uri, deezer_isrc)
-            had_network_error = had_network_error or step2_err
-            if step2 is not None:
-                if step2.syncType == "word":
-                    return step2
-                if step2.syncType == "line" and best_line is None:
-                    best_line = step2
-                elif best_plain is None:
-                    best_plain = step2
-
-        # Step 3: Unison (Better Lyrics crowdsourced database)
-        # Run on miss OR when LRC.red only had line-sync, to try upgrading to richsync (word-sync).
-        known_isrc = deezer_isrc or step1_isrc
-        step3, step3_err = await self._fetch_unison(
+        fallback_isrc = search_isrc if (search_isrc and search_isrc not in tried_isrcs) else None
+        unison_fallback, unison_fb_err = await self._fetch_unison(
             track_uri,
             title,
             artist,
             duration_sec,
-            isrc=known_isrc,
+            isrc=fallback_isrc,
+            include_spotify=True,
+            include_meta=True,
         )
-        had_network_error = had_network_error or step3_err
-        if step3 is not None:
-            if step3.syncType == "word":
-                return step3
-            if step3.syncType == "line" and best_line is None:
-                best_line = step3
+        had_network_error = had_network_error or unison_fb_err
+        if unison_fallback is not None:
+            if unison_fallback.syncType == "word":
+                return unison_fallback
+            if unison_fallback.syncType == "line" and best_line is None:
+                best_line = unison_fallback
             elif best_plain is None:
-                best_plain = step3
+                best_plain = unison_fallback
 
         # If LRC.red or Unison already gave us line-synced lyrics, stop here without calling LRCLib.
         if best_line is not None:
@@ -691,28 +727,65 @@ class LyricsService:
             False,
         )
 
-    async def _fetch_deezer_isrc(
+    def _put_binilink_isrc(self, spotify_id: str, isrc: str | None) -> None:
+        self._binilink_isrcs[spotify_id] = isrc
+        self._binilink_isrcs.move_to_end(spotify_id)
+        while len(self._binilink_isrcs) > self._max_cache_entries * 2:
+            self._binilink_isrcs.popitem(last=False)
+
+    async def _fetch_binilink_isrc(
         self,
-        title: str,
-        artist: str,
-        duration_sec: float | None,
+        track_uri: str | None,
     ) -> tuple[str | None, bool]:
-        clean_song = clean_track_title(title)
-        featured = extract_featured_artists(title)
-        primary = get_primary_artist(artist)
-        query = " ".join(p for p in [primary, clean_song, *featured] if p).strip()
-        if not query:
+        """Resolve a Spotify track ID directly to a verified ISRC via BiniLink."""
+        spotify_id = extract_spotify_track_id(track_uri)
+        if not spotify_id or len(spotify_id) != 22:
             return None, False
 
-        try:
-            res = await self._client.get(
-                DEEZER_SEARCH_URL,
-                params={"q": query, "limit": "5"},
-                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-            )
-        except Exception as exc:
-            logger.debug("[Deezer] Network error for %r: %s", query, exc)
+        if spotify_id in self._binilink_isrcs:
+            self._binilink_isrcs.move_to_end(spotify_id)
+            return self._binilink_isrcs[spotify_id], False
+
+        url = f"{self._binilink_base_url}/api/v1/resolve/spotify/{spotify_id}"
+        headers: dict[str, str] = {
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+        }
+        if self._binilink_token:
+            headers["Authorization"] = f"Bearer {self._binilink_token}"
+
+        res: httpx.Response | None = None
+        for attempt_idx in range(2):
+            try:
+                res = await self._client.get(url, headers=headers)
+            except Exception as exc:
+                logger.debug("[BiniLink] Network error for %s: %s", spotify_id, exc)
+                return None, True
+
+            if res.status_code == 503 and attempt_idx == 0:
+                retry_after = BINILINK_RETRY_DEFAULT_SEC
+                raw_retry = res.headers.get("retry-after")
+                if raw_retry:
+                    try:
+                        retry_after = float(raw_retry)
+                    except ValueError:
+                        retry_after = BINILINK_RETRY_DEFAULT_SEC
+                retry_after = max(0.1, min(BINILINK_RETRY_MAX_SEC, retry_after))
+                logger.debug(
+                    "[BiniLink] 503 for %s; retrying in %.2fs",
+                    spotify_id,
+                    retry_after,
+                )
+                await asyncio.sleep(retry_after)
+                continue
+            break
+
+        if res is None:
             return None, True
+
+        if res.status_code in (400, 404, 422):
+            self._put_binilink_isrc(spotify_id, None)
+            return None, False
 
         if res.status_code != 200:
             return None, res.status_code >= 500 or res.status_code == 429
@@ -722,45 +795,14 @@ class LyricsService:
         except Exception:
             return None, False
 
-        items = payload.get("data") if isinstance(payload, dict) else None
-        if not isinstance(items, list) or not items:
-            return None, False
+        raw_isrc = str((payload or {}).get("isrc") or "").strip().upper()
+        if raw_isrc and _ISRC_RE.match(raw_isrc):
+            self._put_binilink_isrc(spotify_id, raw_isrc)
+            logger.debug("[BiniLink] Resolved %s -> ISRC %s", spotify_id, raw_isrc)
+            return raw_isrc, False
 
-        candidates = [
-            item
-            for item in items
-            if isinstance(item, dict)
-            and (
-                match_artist_strict(artist, str((item.get("artist") or {}).get("name") or ""))
-                or match_artist_strict(primary, str((item.get("artist") or {}).get("name") or ""))
-            )
-            and match_title_strict(clean_song, str(item.get("title") or ""))
-        ]
-        if not candidates:
-            return None, False
-
-        # Strict duration guard: when Spotify duration is known, reject candidates outside ±7s.
-        if duration_sec and duration_sec > 0:
-            duration_matches = [
-                c for c in candidates if _duration_matches(c.get("duration"), duration_sec)
-            ]
-            if not duration_matches:
-                logger.debug(
-                    "[Deezer] Rejected %d candidate(s) for %r due to duration mismatch (target=%.1fs)",
-                    len(candidates),
-                    title,
-                    duration_sec,
-                )
-                return None, False
-            best = min(
-                duration_matches,
-                key=lambda c: abs(float(c.get("duration") or 0) - duration_sec),
-            )
-        else:
-            best = candidates[0]
-
-        isrc = str(best.get("isrc") or "").strip().upper()
-        return (isrc or None), False
+        self._put_binilink_isrc(spotify_id, None)
+        return None, False
 
     async def _fetch_lrc_red_by_isrc(
         self,
@@ -817,18 +859,20 @@ class LyricsService:
         duration_sec: float | None,
         *,
         isrc: str | None = None,
+        include_spotify: bool = True,
+        include_meta: bool = True,
     ) -> tuple[LyricsResult | None, bool]:
-        """Query Unison (?spotify= -> ?isrc= -> ?song=&artist=&duration=) with ETag caching."""
+        """Query Unison (?isrc= -> ?spotify= -> ?song=&artist=&duration=) with ETag caching."""
         clean_song = clean_track_title(title)
         primary = get_primary_artist(artist)
         spotify_id = extract_spotify_track_id(track_uri)
 
         attempts: list[tuple[str, dict[str, str]]] = []
-        if spotify_id:
-            attempts.append(("spotify", {"spotify": spotify_id}))
         if isrc:
             attempts.append(("isrc", {"isrc": isrc.strip().upper()}))
-        if clean_song and primary:
+        if include_spotify and spotify_id:
+            attempts.append(("spotify", {"spotify": spotify_id}))
+        if include_meta and clean_song and primary:
             meta_params: dict[str, str] = {"song": clean_song, "artist": primary}
             if duration_sec and duration_sec > 0:
                 meta_params["duration"] = str(round(duration_sec))
