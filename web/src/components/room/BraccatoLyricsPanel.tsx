@@ -4,12 +4,20 @@ import "@braccato/core/element";
 import "@braccato/core/styles/variables.css";
 import "@braccato/core/styles/lyrics.css";
 import "@braccato/core/styles/instrumental.css";
-import { ExternalLink, Focus, Loader2, Minus, Music2, Plus, RotateCcw, Sparkles } from "lucide-react";
+import {
+  Clock,
+  ExternalLink,
+  Focus,
+  Loader2,
+  Minus,
+  Music2,
+  Plus,
+  RotateCcw,
+} from "lucide-react";
 import { useT } from "../../i18n";
 import { coalesceSyllablesToWords } from "../../lib/lyricsCoalesce";
 import type { BraccatoLyricsElement } from "../../types/braccato";
 import type { LyricsState, NowPlaying, Role } from "../../types/openjam";
-import { GlassCard } from "../glass/GlassCard";
 
 const OFFSET_STORAGE_KEY = "openjam_lyrics_offset_ms";
 const OFFSET_MIN_MS = -5000;
@@ -61,29 +69,29 @@ blyrics-line-scroll-timing-function = cubic-bezier(0.22, 1, 0.36, 1);
 .blyrics-container {
   --blyrics-font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   font-family: var(--blyrics-font-family);
-  --blyrics-font-size: clamp(1.45rem, 2.35vw, 1.95rem);
+  --blyrics-font-size: clamp(1.5rem, 2.6vw, 2.1rem);
   font-size: var(--blyrics-font-size);
   --blyrics-line-height: 1.24;
   --blyrics-font-weight: 800;
   --blyrics-text-color: #ffffff;
   --blyrics-active-opacity: 1;
-  --blyrics-inactive-opacity: 0.45;
+  --blyrics-inactive-opacity: 0.48;
   --blyrics-glow-color: color(display-p3 1 1 1 / 0.42);
   --blyrics-highlight-glow-radius-from: 0.65rem;
   --blyrics-padding: 0.85rem 0;
-  padding: 1.25rem 0.75rem 3.5rem;
+  padding: 1rem 0.25rem 3.5rem;
 
   /* Smooth Apple Music edge fade */
-  --blyrics-fade-top: 14%;
+  --blyrics-fade-top: 12%;
   --blyrics-fade-bottom: 16%;
 
-  /* Past lines fade darker & softer than upcoming lines */
+  /* Past lines fade softer than upcoming lines */
   --blyrics-line-opacity-before: 1 0.32 0.18 0.10;
-  --blyrics-line-opacity-after: 1 0.62 0.48 0.36;
+  --blyrics-line-opacity-after: 1 0.64 0.50 0.38;
   --blyrics-line-blur-before: 0 1.25px 2.5px 3.5px;
   --blyrics-line-blur-after: 0 0.5px 1.25px 2.25px;
   --blyrics-line-scale: 1 0.96 0.94;
-  --blyrics-line-opacity-browsing: 0.78;
+  --blyrics-line-opacity-browsing: 0.80;
   --blyrics-scale: 0.96;
   --blyrics-active-scale: 1;
   --blyrics-scale-transition-duration: 0.24s;
@@ -134,6 +142,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
   const { t } = useT();
   const isPrivileged = role === "host" || role === "cohost";
   const [offsetMs, setOffsetMs] = useState<number>(loadSavedOffsetMs);
+  const [offsetOpen, setOffsetOpen] = useState<boolean>(false);
   const [autoscrollPaused, setAutoscrollPaused] = useState<boolean>(false);
 
   const lyricsElementRef = useRef<BraccatoLyricsElement | null>(null);
@@ -219,7 +228,6 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
           target.playing = nowPlayingRef.current.isPlaying;
         };
         snapToLive();
-        // Re-apply once after Braccato completes initial WebGL layout for the new track
         postLoadRaf = window.requestAnimationFrame(snapToLive);
       }
     }
@@ -378,13 +386,6 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
   };
 
   const offsetSecondsLabel = `${offsetMs >= 0 ? "+" : ""}${(offsetMs / 1000).toFixed(1)}s`;
-  const syncBadgeLabel =
-    lyrics?.syncType === "word"
-      ? t("lyricsSyncWord")
-      : lyrics?.syncType === "line"
-        ? t("lyricsSyncLine")
-        : null;
-
   const isUnisonSource = lyrics?.sourceLabel === "Unison";
 
   const renderAttribution = (className: string) => {
@@ -458,67 +459,18 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
   };
 
   return (
-    <GlassCard className="flex h-[560px] flex-col p-4 sm:p-5 lg:h-[620px]">
-      {/* Header Bar */}
-      <div className="mb-3 flex items-center justify-between gap-2 border-b border-white/10 pb-3">
-        <div className="flex min-w-0 items-center gap-2">
-          <Sparkles className="h-4 w-4 shrink-0 text-white/75" />
-          <h2 className="truncate text-sm font-semibold text-white">{t("lyricsTab")}</h2>
-          {syncBadgeLabel && hasSyncedLyrics && (
-            <span className="rounded-full border border-white/15 bg-white/[0.08] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-white/75">
-              {syncBadgeLabel}
-            </span>
-          )}
-        </div>
-
-        {/* Per-device sync offset controls */}
-        {hasSyncedLyrics && (
-          <div
-            className="flex shrink-0 items-center gap-1 rounded-full border border-white/15 bg-white/[0.06] px-1.5 py-0.5 text-[11px] text-white/75"
-            title={t("lyricsOffsetHint")}
-          >
-            <button
-              type="button"
-              onClick={() => adjustOffset(-OFFSET_STEP_MS)}
-              disabled={offsetMs <= OFFSET_MIN_MS}
-              className="flex h-6 w-6 items-center justify-center rounded-full transition hover:bg-white/15 hover:text-white disabled:opacity-35"
-              aria-label={t("lyricsOffsetEarlier")}
-            >
-              <Minus className="h-3 w-3" />
-            </button>
-            <button
-              type="button"
-              onClick={resetOffset}
-              className="tabular-nums flex items-center gap-1 rounded-full px-1.5 py-0.5 font-medium text-white/85 transition hover:bg-white/10 hover:text-white"
-              title={t("lyricsOffsetReset")}
-            >
-              <span>{offsetSecondsLabel}</span>
-              {offsetMs !== 0 && <RotateCcw className="h-2.5 w-2.5 text-white/60" />}
-            </button>
-            <button
-              type="button"
-              onClick={() => adjustOffset(OFFSET_STEP_MS)}
-              disabled={offsetMs >= OFFSET_MAX_MS}
-              className="flex h-6 w-6 items-center justify-center rounded-full transition hover:bg-white/15 hover:text-white disabled:opacity-35"
-              aria-label={t("lyricsOffsetLater")}
-            >
-              <Plus className="h-3 w-3" />
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* Main Lyrics Viewport */}
+    <div className="relative flex h-full min-h-0 flex-1 flex-col">
+      {/* Main Full-Bleed Borderless Lyrics Viewport */}
       <div className="relative min-h-0 flex-1 overflow-hidden">
         {!nowPlaying.trackUri ? (
-          <div className="flex h-full flex-col items-center justify-center gap-2.5 px-6 text-center text-white/55">
-            <Music2 className="h-8 w-8 text-white/30" />
-            <p className="text-sm font-semibold text-white/80">{t("nothingPlaying")}</p>
-            <p className="max-w-xs text-xs text-white/50">{t("nothingPlayingHint")}</p>
+          <div className="flex h-full flex-col items-center justify-center gap-2.5 px-6 text-center text-white/60">
+            <Music2 className="h-8 w-8 text-white/35" />
+            <p className="text-sm font-semibold text-white/85">{t("nothingPlaying")}</p>
+            <p className="max-w-xs text-xs text-white/55">{t("nothingPlayingHint")}</p>
           </div>
         ) : lyrics?.status === "loading" ? (
-          <div className="flex h-full flex-col items-center justify-center gap-3 text-sm text-white/60">
-            <Loader2 className="h-5 w-5 animate-spin text-white/75" />
+          <div className="flex h-full flex-col items-center justify-center gap-3 text-sm text-white/65">
+            <Loader2 className="h-5 w-5 animate-spin text-white/80" />
             <span>{t("lyricsLoading")}</span>
           </div>
         ) : hasSyncedLyrics ? (
@@ -535,28 +487,90 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
                   overflowY: "auto",
                 }}
               />
+
+              {/* Bottom-left compact timing offset control (Apple Music floating corner button) */}
+              <div className="absolute bottom-2 left-1 z-10 flex items-center">
+                {offsetOpen ? (
+                  <div
+                    className="flex items-center gap-1 rounded-full bg-black/45 px-1.5 py-1 text-[11px] text-white/90 shadow-lg backdrop-blur-md"
+                    title={t("lyricsOffsetHint")}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => adjustOffset(-OFFSET_STEP_MS)}
+                      disabled={offsetMs <= OFFSET_MIN_MS}
+                      className="flex h-6 w-6 items-center justify-center rounded-full transition hover:bg-white/15 disabled:opacity-35"
+                      aria-label={t("lyricsOffsetEarlier")}
+                    >
+                      <Minus className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={resetOffset}
+                      className="tabular-nums flex items-center gap-1 rounded-full px-1.5 py-0.5 font-semibold text-white transition hover:bg-white/10"
+                      title={t("lyricsOffsetReset")}
+                    >
+                      <span>{offsetSecondsLabel}</span>
+                      {offsetMs !== 0 && <RotateCcw className="h-2.5 w-2.5 text-white/70" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => adjustOffset(OFFSET_STEP_MS)}
+                      disabled={offsetMs >= OFFSET_MAX_MS}
+                      className="flex h-6 w-6 items-center justify-center rounded-full transition hover:bg-white/15 disabled:opacity-35"
+                      aria-label={t("lyricsOffsetLater")}
+                    >
+                      <Plus className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOffsetOpen(false)}
+                      className="flex h-6 w-6 items-center justify-center rounded-full text-white/60 transition hover:bg-white/15 hover:text-white"
+                      aria-label={t("close")}
+                    >
+                      <Clock className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setOffsetOpen(true)}
+                    aria-label={t("lyricsOffsetToggle")}
+                    title={t("lyricsOffsetHint")}
+                    className={`flex h-9 items-center justify-center gap-1.5 rounded-full bg-white/[0.16] text-white/90 shadow-lg backdrop-blur-md transition hover:bg-white/[0.26] active:scale-95 ${
+                      offsetMs !== 0 ? "px-3 text-[11px] font-semibold tabular-nums" : "w-9"
+                    }`}
+                  >
+                    <Clock className="h-4 w-4 shrink-0" />
+                    {offsetMs !== 0 && <span>{offsetSecondsLabel}</span>}
+                  </button>
+                )}
+              </div>
+
+              {/* Bottom-right icon-only resume autoscroll button */}
               {autoscrollPaused && (
                 <button
                   type="button"
                   onClick={handleResumeAutoscroll}
                   aria-label={t("lyricsResumeAutoscroll")}
                   title={t("lyricsResumeAutoscroll")}
-                  className="absolute bottom-3 right-3 z-10 flex h-9 w-9 items-center justify-center rounded-full border border-white/20 bg-black/60 text-white/90 shadow-lg backdrop-blur-md transition hover:scale-105 hover:bg-black/75 hover:text-white active:scale-95"
+                  className="absolute bottom-2 right-1 z-10 flex h-9 w-9 items-center justify-center rounded-full bg-white/[0.16] text-white/90 shadow-lg backdrop-blur-md transition hover:scale-105 hover:bg-white/[0.26] hover:text-white active:scale-95"
                 >
                   <Focus className="h-4 w-4" />
                 </button>
               )}
             </div>
+
             {renderAttribution(
-              "mt-2 flex shrink-0 items-center justify-between gap-2 border-t border-white/10 pt-2.5 text-[11px] text-white/50"
+              "mt-1 flex shrink-0 items-center justify-between gap-2 px-1 pt-1 text-[11px] text-white/55"
             )}
           </div>
         ) : hasPlainLyrics ? (
-          <div className="h-full overflow-y-auto px-3 py-4">
-            <p className="mb-4 text-[11px] font-medium uppercase tracking-wider text-white/45">
+          <div className="apple-scroll-fade h-full overflow-y-auto px-1 py-4">
+            <p className="mb-4 text-[11px] font-medium uppercase tracking-wider text-white/50">
               {t("lyricsUnsyncedNotice")}
             </p>
-            <div className="space-y-3 text-lg font-semibold leading-relaxed text-white/85 sm:text-xl">
+            <div className="space-y-3 text-xl font-bold leading-snug text-white/90 sm:text-2xl">
               {plainLines.map((line, idx) =>
                 line.trim() ? (
                   <p key={idx}>{line}</p>
@@ -566,19 +580,19 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
               )}
             </div>
             {renderAttribution(
-              "mt-6 flex items-center justify-between gap-2 border-t border-white/10 pt-3 text-[11px] text-white/50"
+              "mt-6 flex items-center justify-between gap-2 pt-3 text-[11px] text-white/55"
             )}
           </div>
         ) : (
-          <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-white/55">
-            <Music2 className="h-8 w-8 text-white/30" />
-            <p className="text-sm font-semibold text-white/80">
+          <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-white/60">
+            <Music2 className="h-8 w-8 text-white/35" />
+            <p className="text-sm font-semibold text-white/85">
               {lyrics?.status === "error" ? t("lyricsError") : t("lyricsNotFound")}
             </p>
-            <p className="max-w-xs text-xs text-white/50">{t("lyricsNotFoundHint")}</p>
+            <p className="max-w-xs text-xs text-white/55">{t("lyricsNotFoundHint")}</p>
           </div>
         )}
       </div>
-    </GlassCard>
+    </div>
   );
 });
