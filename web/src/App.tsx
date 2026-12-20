@@ -63,6 +63,28 @@ function normalizeQueueSegments(items: QueueItem[]): QueueItem[] {
   return [...locked, ...queued, ...pending];
 }
 
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState<boolean>(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    return window.matchMedia(query).matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mql = window.matchMedia(query);
+    const onChange = (e: MediaQueryListEvent) => setMatches(e.matches);
+    setMatches(mql.matches);
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, [query]);
+
+  return matches;
+}
+
 export function App() {
   const { t, locale, setLocale } = useT();
   const [session, setSession] = useState<StoredSession | null>(() => {
@@ -978,30 +1000,67 @@ export function App() {
   const upNextCount = snapshot
     ? snapshot.queue.filter((i) => i.status !== "pending_approval").length
     : 0;
-  const handleToggleMode = useCallback((mode: "lyrics" | "queue") => {
-    setActiveMode((prev) => (prev === mode ? "artwork" : mode));
-  }, []);
+  const isWideSplit = useMediaQuery(
+    "(orientation: landscape) and (min-width: 560px), (min-width: 1024px)"
+  );
+  const isCompactHeight = useMediaQuery("(max-height: 540px)");
+
+  const effectiveDockMode: PlayerViewMode = isWideSplit
+    ? activeMode === "queue"
+      ? "queue"
+      : "lyrics"
+    : activeMode;
+
+  const handleToggleMode = useCallback(
+    (mode: "lyrics" | "queue") => {
+      if (isWideSplit) {
+        setActiveMode((prev) => {
+          const currentRight = prev === "queue" ? "queue" : "lyrics";
+          if (mode === "queue") {
+            return currentRight === "queue" ? "lyrics" : "queue";
+          }
+          return "lyrics";
+        });
+      } else {
+        setActiveMode((prev) => (prev === mode ? "artwork" : mode));
+      }
+    },
+    [isWideSplit]
+  );
 
   return (
-    <div className="min-h-dvh text-white">
+    <div className="relative min-h-dvh text-white">
       <AmbientBackdrop
         albumArtUrl={snapshot?.nowPlaying.albumArtUrl ?? null}
         seed={snapshot?.nowPlaying.title ?? snapshot?.roomName}
+        landscapeArtBleed={Boolean(session && snapshot && isWideSplit)}
       />
 
       {!session ? (
-        <NumericCodePad
-          initialCode={initialCode}
-          loading={joining}
-          error={joinError}
-          onJoin={(c, name) => void handleJoinByCode(c, name)}
-        />
+        <div className="relative z-10">
+          <NumericCodePad
+            initialCode={initialCode}
+            loading={joining}
+            error={joinError}
+            onJoin={(c, name) => void handleJoinByCode(c, name)}
+          />
+        </div>
       ) : (
-        <div className="flex h-dvh w-full flex-col overflow-hidden px-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] pt-[max(0.75rem,env(safe-area-inset-top))] sm:px-8">
+        <div
+          className={`relative z-10 flex h-dvh w-full flex-col overflow-hidden ${
+            isCompactHeight
+              ? "px-4 pb-[max(0.65rem,env(safe-area-inset-bottom))] pt-[max(0.5rem,env(safe-area-inset-top))] sm:px-6"
+              : "px-5 pb-[max(1.1rem,env(safe-area-inset-bottom))] pt-[max(0.75rem,env(safe-area-inset-top))] sm:px-8"
+          }`}
+        >
           {/* Minimal Top Status Strip */}
-          <header className="mx-auto flex w-full max-w-6xl shrink-0 items-center justify-between gap-3 pb-2">
-            <div className="flex min-w-0 items-center gap-2 text-xs text-white/75">
-              <span className="truncate font-semibold tracking-tight text-white/90">
+          <header
+            className={`mx-auto flex w-full max-w-6xl shrink-0 items-center justify-between gap-3 ${
+              isCompactHeight ? "pb-1.5" : "pb-2"
+            }`}
+          >
+            <div className="flex min-w-0 items-center gap-2 text-xs text-white/80">
+              <span className="truncate font-semibold tracking-tight text-white">
                 {snapshot?.roomName || t("appName")}
               </span>
               <span
@@ -1015,7 +1074,7 @@ export function App() {
                 }`}
               />
               {snapshot && (
-                <span className="inline-flex shrink-0 items-center gap-1 text-white/55">
+                <span className="inline-flex shrink-0 items-center gap-1 text-white/60">
                   <Users className="h-3 w-3" />
                   <span className="tabular-nums">{activeMemberCount}</span>
                 </span>
@@ -1026,7 +1085,7 @@ export function App() {
               type="button"
               onClick={() => setLocale(locale === "en" ? "id" : "en")}
               aria-label="Toggle language"
-              className="shrink-0 rounded-full bg-white/[0.12] px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-white/80 backdrop-blur-md transition hover:bg-white/[0.22] hover:text-white"
+              className="shrink-0 rounded-full bg-white/[0.14] px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-white/85 backdrop-blur-md transition hover:bg-white/[0.24] hover:text-white"
             >
               {locale}
             </button>
@@ -1051,82 +1110,41 @@ export function App() {
 
           {/* Full-Bleed Apple Music Stage */}
           {snapshot ? (
-            <main
-              className={`mx-auto flex min-h-0 w-full flex-1 flex-col ${
-                activeMode === "artwork"
-                  ? "max-w-[420px] justify-between lg:justify-center"
-                  : "max-w-[460px] lg:grid lg:max-w-6xl lg:grid-cols-12 lg:items-stretch lg:gap-12"
-              }`}
-            >
-              {/* Mobile Mini-Player Header (Lyrics & Queue modes) */}
-              {activeMode !== "artwork" && (
-                <div className="shrink-0 lg:hidden">
-                  <MiniPlayerHeader
-                    nowPlaying={snapshot.nowPlaying}
-                    onReturnToArtwork={() => setActiveMode("artwork")}
-                    onOpenQr={() => setQrOpen(true)}
-                    onLeave={handleLeave}
-                  />
-                </div>
-              )}
-
-              {/* Primary Player Column (Artwork + Persistent PlayerDock) */}
-              <div
-                className={
-                  activeMode === "artwork"
-                    ? "flex min-h-0 flex-1 flex-col justify-between lg:flex-initial lg:justify-center"
-                    : "contents lg:col-span-5 lg:flex lg:flex-col lg:justify-center"
-                }
+            isWideSplit ? (
+              /* Rotated Landscape & Desktop Split: Album Art + Controls Left, Lyrics / Queue Right */
+              <main
+                className={`mx-auto flex min-h-0 w-full max-w-6xl flex-1 items-stretch ${
+                  isCompactHeight ? "gap-6" : "gap-10 lg:gap-14"
+                }`}
               >
-                <div
-                  className={
-                    activeMode === "artwork"
-                      ? "flex min-h-0 flex-1 flex-col justify-center py-2 lg:flex-initial"
-                      : "hidden lg:block"
-                  }
-                >
+                <div className="flex w-[44%] max-w-[420px] shrink-0 flex-col justify-center">
                   <NowPlayingArtwork
                     nowPlaying={snapshot.nowPlaying}
+                    compact={isCompactHeight}
                     onOpenQr={() => setQrOpen(true)}
                     onLeave={handleLeave}
                   />
-                </div>
-
-                <div className="order-last shrink-0 pt-2 lg:order-none lg:mt-4 lg:pt-0">
-                  <PlayerDock
-                    nowPlaying={snapshot.nowPlaying}
-                    activeDeviceName={snapshot.activeDeviceName}
-                    permissions={snapshot.permissions}
-                    role={session.role}
-                    memberId={session.memberId}
-                    activeMemberCount={activeMemberCount}
-                    activeMode={activeMode}
-                    upNextCount={upNextCount}
-                    onToggleMode={handleToggleMode}
-                    onOpenAirplay={() => setHostDrawerOpen(true)}
-                    onPlaybackAction={handlePlaybackAction}
-                    onVoteSkip={handleVoteSkip}
-                  />
-                </div>
-              </div>
-
-              {/* Borderless Lyrics / Queue (+ Inline Search) Stage */}
-              {activeMode !== "artwork" && (
-                <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:col-span-7 lg:h-full lg:py-2">
-                  {activeMode === "lyrics" ? (
-                    <BraccatoLyricsPanel
+                  <div className={isCompactHeight ? "mt-2.5" : "mt-4"}>
+                    <PlayerDock
                       nowPlaying={snapshot.nowPlaying}
-                      lyrics={snapshot.lyrics ?? null}
+                      activeDeviceName={snapshot.activeDeviceName}
+                      permissions={snapshot.permissions}
                       role={session.role}
-                      onSeek={
-                        isPrivileged
-                          ? (positionMs) => {
-                              void handlePlaybackAction("seek", { positionMs });
-                            }
-                          : undefined
-                      }
+                      memberId={session.memberId}
+                      activeMemberCount={activeMemberCount}
+                      activeMode={effectiveDockMode}
+                      upNextCount={upNextCount}
+                      compact={isCompactHeight}
+                      onToggleMode={handleToggleMode}
+                      onOpenAirplay={() => setHostDrawerOpen(true)}
+                      onPlaybackAction={handlePlaybackAction}
+                      onVoteSkip={handleVoteSkip}
                     />
-                  ) : (
+                  </div>
+                </div>
+
+                <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                  {effectiveDockMode === "queue" ? (
                     <QueueDrawer
                       queue={snapshot.queue}
                       autoplayPreview={snapshot.autoplayPreview ?? []}
@@ -1146,10 +1164,111 @@ export function App() {
                       onClearQueue={handleClearQueue}
                       onReorder={handleReorder}
                     />
+                  ) : (
+                    <BraccatoLyricsPanel
+                      nowPlaying={snapshot.nowPlaying}
+                      lyrics={snapshot.lyrics ?? null}
+                      role={session.role}
+                      onSeek={
+                        isPrivileged
+                          ? (positionMs) => {
+                              void handlePlaybackAction("seek", { positionMs });
+                            }
+                          : undefined
+                      }
+                    />
                   )}
                 </div>
-              )}
-            </main>
+              </main>
+            ) : (
+              /* Portrait Phone Full-Bleed Layout */
+              <main className="mx-auto flex min-h-0 w-full max-w-[430px] flex-1 flex-col">
+                {activeMode === "artwork" ? (
+                  <div className="my-auto flex w-full flex-col gap-5 py-2">
+                    <NowPlayingArtwork
+                      nowPlaying={snapshot.nowPlaying}
+                      onOpenQr={() => setQrOpen(true)}
+                      onLeave={handleLeave}
+                    />
+                    <PlayerDock
+                      nowPlaying={snapshot.nowPlaying}
+                      activeDeviceName={snapshot.activeDeviceName}
+                      permissions={snapshot.permissions}
+                      role={session.role}
+                      memberId={session.memberId}
+                      activeMemberCount={activeMemberCount}
+                      activeMode={effectiveDockMode}
+                      upNextCount={upNextCount}
+                      onToggleMode={handleToggleMode}
+                      onOpenAirplay={() => setHostDrawerOpen(true)}
+                      onPlaybackAction={handlePlaybackAction}
+                      onVoteSkip={handleVoteSkip}
+                    />
+                  </div>
+                ) : (
+                  <>
+                    <MiniPlayerHeader
+                      nowPlaying={snapshot.nowPlaying}
+                      onReturnToArtwork={() => setActiveMode("artwork")}
+                      onOpenQr={() => setQrOpen(true)}
+                      onLeave={handleLeave}
+                    />
+                    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                      {activeMode === "lyrics" ? (
+                        <BraccatoLyricsPanel
+                          nowPlaying={snapshot.nowPlaying}
+                          lyrics={snapshot.lyrics ?? null}
+                          role={session.role}
+                          onSeek={
+                            isPrivileged
+                              ? (positionMs) => {
+                                  void handlePlaybackAction("seek", { positionMs });
+                                }
+                              : undefined
+                          }
+                        />
+                      ) : (
+                        <QueueDrawer
+                          queue={snapshot.queue}
+                          autoplayPreview={snapshot.autoplayPreview ?? []}
+                          members={snapshot.members}
+                          permissions={snapshot.permissions}
+                          role={session.role}
+                          memberId={session.memberId}
+                          nowPlayingUri={snapshot.nowPlaying.trackUri}
+                          isMuted={isMuted}
+                          onSearch={handleSearch}
+                          onEnqueue={handleEnqueue}
+                          onApprove={handleApprove}
+                          onReject={handleReject}
+                          onRemove={handleRemove}
+                          onPlayNext={handlePlayNext}
+                          onMove={handleMove}
+                          onClearQueue={handleClearQueue}
+                          onReorder={handleReorder}
+                        />
+                      )}
+                    </div>
+                    <div className="shrink-0 pt-2">
+                      <PlayerDock
+                        nowPlaying={snapshot.nowPlaying}
+                        activeDeviceName={snapshot.activeDeviceName}
+                        permissions={snapshot.permissions}
+                        role={session.role}
+                        memberId={session.memberId}
+                        activeMemberCount={activeMemberCount}
+                        activeMode={effectiveDockMode}
+                        upNextCount={upNextCount}
+                        onToggleMode={handleToggleMode}
+                        onOpenAirplay={() => setHostDrawerOpen(true)}
+                        onPlaybackAction={handlePlaybackAction}
+                        onVoteSkip={handleVoteSkip}
+                      />
+                    </div>
+                  </>
+                )}
+              </main>
+            )
           ) : (
             <div className="flex flex-1 flex-col items-center justify-center gap-4 text-sm text-white/65">
               <div className="flex items-center gap-2.5">
