@@ -26,7 +26,7 @@ LyricsFormat = Literal["ttml", "lrc", "plain"]
 LyricsSyncType = Literal["word", "line", "none"]
 LyricsStatus = Literal["idle", "loading", "ready", "not_found", "error"]
 
-USER_AGENT = f"OpenJam/{__version__} (+https://github.com/BoredKevin/openjam)"
+USER_AGENT = f"OpenJam/{__version__} (+https://jam.bkev.in; abuse@boredkevin.com)"
 LRC_RED_BASE = "https://lrc.red"
 LRC_RED_SEARCH_URL = "https://lrc.red/api/v1"
 DEEZER_SEARCH_URL = "https://api.deezer.com/search"
