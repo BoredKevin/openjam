@@ -172,6 +172,21 @@ async def _browser_login_with_fallback(saved: SavedSession | None) -> AsyncClien
         raise last_exc
 
 
+def _normalize_volume_percent(raw: Any, default: int = 100) -> int:
+    """Normalize Spotify Connect volume (either 0..100 or 16-bit 0..65535) to 0..100."""
+    if raw is None:
+        return default
+    try:
+        val = int(round(float(raw)))
+    except (TypeError, ValueError):
+        return default
+    if val <= 0:
+        return 0
+    if val > 100:
+        val = int(round((val / 65535.0) * 100.0))
+    return max(0, min(100, val))
+
+
 class SpotifyService:
     """Manages SpotAPI authentication, track search, Connect commands, JIT feeder, and polling."""
 
@@ -447,7 +462,7 @@ class SpotifyService:
                 self.state.activeDeviceName = new_name
                 vol = getattr(dev, "volume", None)
                 if vol is not None:
-                    self.state.nowPlaying.volumePercent = int(vol)
+                    self.state.nowPlaying.volumePercent = _normalize_volume_percent(vol)
                 return changed
         return False
 
@@ -460,7 +475,7 @@ class SpotifyService:
                 "id": getattr(d, "id", ""),
                 "name": getattr(d, "name", "Unknown Device"),
                 "type": getattr(d, "type", "unknown"),
-                "volume": int(getattr(d, "volume", 100) or 100),
+                "volume": _normalize_volume_percent(getattr(d, "volume", None), default=100),
                 "isActive": bool(getattr(d, "is_active", False)),
                 "isControllable": bool(getattr(d, "is_controllable", True)),
             }

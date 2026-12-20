@@ -196,12 +196,14 @@ export const PlayerDock = memo(function PlayerDock({
 }: PlayerDockProps) {
   const { t } = useT();
   const isPrivileged = role === "host" || role === "cohost";
-  const [volume, setVolume] = useState(nowPlaying.volumePercent);
+  const clampVol = (v: number) =>
+    Math.max(0, Math.min(100, Math.round(Number.isFinite(v) ? v : 100)));
+  const [volume, setVolume] = useState(() => clampVol(nowPlaying.volumePercent));
   const volumeDraggingRef = useRef(false);
 
   useEffect(() => {
     if (!volumeDraggingRef.current) {
-      setVolume(nowPlaying.volumePercent);
+      setVolume(clampVol(nowPlaying.volumePercent));
     }
   }, [nowPlaying.volumePercent]);
 
