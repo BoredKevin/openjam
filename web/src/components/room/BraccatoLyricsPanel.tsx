@@ -29,6 +29,7 @@ interface BraccatoLyricsPanelProps {
   lyrics: LyricsState | null;
   role: Role;
   onSeek?: (positionMs: number) => void;
+  onTapLyrics?: () => void;
 }
 
 function loadSavedOffsetMs(): number {
@@ -69,17 +70,17 @@ blyrics-line-scroll-timing-function = cubic-bezier(0.22, 1, 0.36, 1);
 .blyrics-container {
   --blyrics-font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   font-family: var(--blyrics-font-family);
-  --blyrics-font-size: clamp(1.35rem, 2.5vw, 2.05rem);
+  --blyrics-font-size: clamp(1.75rem, 5.4vw, 2.3rem);
   font-size: var(--blyrics-font-size);
-  --blyrics-line-height: 1.24;
+  --blyrics-line-height: 1.22;
   --blyrics-font-weight: 800;
   --blyrics-text-color: #ffffff;
   --blyrics-active-opacity: 1;
   --blyrics-inactive-opacity: 0.48;
   --blyrics-glow-color: color(display-p3 1 1 1 / 0.42);
   --blyrics-highlight-glow-radius-from: 0.65rem;
-  --blyrics-padding: 0.75rem 0;
-  padding: 0.75rem 0.25rem 2.75rem;
+  --blyrics-padding: 0.85rem 0;
+  padding: 0.85rem 0.25rem 3rem;
 
   /* Smooth Apple Music edge fade */
   --blyrics-fade-top: 10%;
@@ -87,11 +88,11 @@ blyrics-line-scroll-timing-function = cubic-bezier(0.22, 1, 0.36, 1);
 
   /* Past lines fade softer than upcoming lines */
   --blyrics-line-opacity-before: 1 0.34 0.20 0.12;
-  --blyrics-line-opacity-after: 1 0.66 0.52 0.40;
+  --blyrics-line-opacity-after: 1 0.68 0.54 0.42;
   --blyrics-line-blur-before: 0 1.25px 2.5px 3.5px;
   --blyrics-line-blur-after: 0 0.5px 1.25px 2.25px;
   --blyrics-line-scale: 1 0.96 0.94;
-  --blyrics-line-opacity-browsing: 0.82;
+  --blyrics-line-opacity-browsing: 0.84;
   --blyrics-scale: 0.96;
   --blyrics-active-scale: 1;
   --blyrics-scale-transition-duration: 0.24s;
@@ -112,12 +113,12 @@ blyrics-line-scroll-timing-function = cubic-bezier(0.22, 1, 0.36, 1);
 .blyrics--word,
 .blyrics-word-highlight {
   font-family: var(--blyrics-font-family) !important;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.025em;
 }
 
 .blyrics--line {
   font-size: var(--blyrics-font-size) !important;
-  padding-block: 0.72rem !important;
+  padding-block: 0.85rem !important;
   margin-block: 0 !important;
   contain: layout style;
   will-change: transform, opacity;
@@ -138,6 +139,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
   lyrics,
   role,
   onSeek,
+  onTapLyrics,
 }: BraccatoLyricsPanelProps) {
   const { t } = useT();
   const isPrivileged = role === "host" || role === "cohost";
@@ -385,20 +387,23 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
   const isUnisonSource = lyrics?.sourceLabel === "Unison";
 
   const renderOffsetControl = () => (
-    <div className="flex shrink-0 items-center">
+    <div
+      className="flex shrink-0 items-center"
+      onClick={(e) => e.stopPropagation()}
+    >
       {offsetOpen ? (
         <div
-          className="flex items-center gap-0.5 rounded-full bg-white/[0.14] px-1 py-0.5 text-[11px] text-white/95 backdrop-blur-md"
+          className="flex items-center gap-0.5 rounded-full bg-white/[0.16] px-1.5 py-0.5 text-xs text-white/95 backdrop-blur-md"
           title={t("lyricsOffsetHint")}
         >
           <button
             type="button"
             onClick={() => adjustOffset(-OFFSET_STEP_MS)}
             disabled={offsetMs <= OFFSET_MIN_MS}
-            className="flex h-5 w-5 items-center justify-center rounded-full transition hover:bg-white/15 disabled:opacity-35"
+            className="flex h-6 w-6 items-center justify-center rounded-full transition hover:bg-white/15 disabled:opacity-35"
             aria-label={t("lyricsOffsetEarlier")}
           >
-            <Minus className="h-3 w-3" />
+            <Minus className="h-3.5 w-3.5" />
           </button>
           <button
             type="button"
@@ -407,24 +412,24 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
             title={t("lyricsOffsetReset")}
           >
             <span>{offsetSecondsLabel}</span>
-            {offsetMs !== 0 && <RotateCcw className="h-2.5 w-2.5 text-white/75" />}
+            {offsetMs !== 0 && <RotateCcw className="h-3 w-3 text-white/75" />}
           </button>
           <button
             type="button"
             onClick={() => adjustOffset(OFFSET_STEP_MS)}
             disabled={offsetMs >= OFFSET_MAX_MS}
-            className="flex h-5 w-5 items-center justify-center rounded-full transition hover:bg-white/15 disabled:opacity-35"
+            className="flex h-6 w-6 items-center justify-center rounded-full transition hover:bg-white/15 disabled:opacity-35"
             aria-label={t("lyricsOffsetLater")}
           >
-            <Plus className="h-3 w-3" />
+            <Plus className="h-3.5 w-3.5" />
           </button>
           <button
             type="button"
             onClick={() => setOffsetOpen(false)}
-            className="flex h-5 w-5 items-center justify-center rounded-full text-white/65 transition hover:bg-white/15 hover:text-white"
+            className="flex h-6 w-6 items-center justify-center rounded-full text-white/65 transition hover:bg-white/15 hover:text-white"
             aria-label={t("close")}
           >
-            <Clock className="h-3 w-3" />
+            <Clock className="h-3.5 w-3.5" />
           </button>
         </div>
       ) : (
@@ -433,11 +438,11 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
           onClick={() => setOffsetOpen(true)}
           aria-label={t("lyricsOffsetToggle")}
           title={t("lyricsOffsetHint")}
-          className={`flex h-6 items-center justify-center gap-1 rounded-full bg-white/[0.12] text-[11px] font-semibold text-white/80 backdrop-blur-md transition hover:bg-white/[0.22] hover:text-white active:scale-95 ${
-            offsetMs !== 0 ? "px-2 tabular-nums" : "w-6"
+          className={`flex h-7 items-center justify-center gap-1 rounded-full bg-white/[0.14] text-xs font-semibold text-white/85 backdrop-blur-md transition hover:bg-white/[0.24] hover:text-white active:scale-95 ${
+            offsetMs !== 0 ? "px-2.5 tabular-nums" : "w-7"
           }`}
         >
-          <Clock className="h-3 w-3 shrink-0" />
+          <Clock className="h-3.5 w-3.5 shrink-0" />
           {offsetMs !== 0 && <span>{offsetSecondsLabel}</span>}
         </button>
       )}
@@ -447,8 +452,11 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
   const renderAttribution = (withOffsetControl: boolean) => {
     if (!lyrics?.sourceLabel && !withOffsetControl) return null;
     return (
-      <div className="flex shrink-0 items-center justify-between gap-2 px-1 pt-1.5 text-[11px] text-white/60">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+      <div className="flex shrink-0 items-center justify-between gap-2 px-1 pt-2 text-xs text-white/65">
+        <div
+          className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5"
+          onClick={(e) => e.stopPropagation()}
+        >
           {lyrics?.sourceLabel &&
             (isUnisonSource ? (
               <>
@@ -457,15 +465,15 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
                     href={lyrics.sourceUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 font-semibold text-white/80 underline decoration-white/30 underline-offset-2 transition hover:text-white"
+                    className="inline-flex items-center gap-1 font-semibold text-white/85 underline decoration-white/30 underline-offset-2 transition hover:text-white"
                   >
                     <span>
                       {t("lyricsFrom")} {lyrics.sourceLabel}
                     </span>
-                    <ExternalLink className="h-2.5 w-2.5" />
+                    <ExternalLink className="h-3 w-3" />
                   </a>
                 ) : (
-                  <span className="font-semibold text-white/80">
+                  <span className="font-semibold text-white/85">
                     {t("lyricsFrom")} {lyrics.sourceLabel}
                   </span>
                 )}
@@ -478,13 +486,13 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
                         href={lyrics.submitterUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 font-semibold text-white/80 underline decoration-white/30 underline-offset-2 transition hover:text-white"
+                        className="inline-flex items-center gap-1 font-semibold text-white/85 underline decoration-white/30 underline-offset-2 transition hover:text-white"
                       >
                         <span>{lyrics.submitterName}</span>
-                        <ExternalLink className="h-2.5 w-2.5" />
+                        <ExternalLink className="h-3 w-3" />
                       </a>
                     ) : (
-                      <span className="font-semibold text-white/80">{lyrics.submitterName}</span>
+                      <span className="font-semibold text-white/85">{lyrics.submitterName}</span>
                     )}
                   </>
                 )}
@@ -497,13 +505,13 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
                     href={lyrics.sourceUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 font-semibold text-white/80 underline decoration-white/30 underline-offset-2 transition hover:text-white"
+                    className="inline-flex items-center gap-1 font-semibold text-white/85 underline decoration-white/30 underline-offset-2 transition hover:text-white"
                   >
                     <span>{lyrics.sourceLabel}</span>
-                    <ExternalLink className="h-2.5 w-2.5" />
+                    <ExternalLink className="h-3 w-3" />
                   </a>
                 ) : (
-                  <span className="font-semibold text-white/80">{lyrics.sourceLabel}</span>
+                  <span className="font-semibold text-white/85">{lyrics.sourceLabel}</span>
                 )}
               </>
             ))}
@@ -515,17 +523,20 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
   };
 
   return (
-    <div className="relative flex h-full min-h-0 flex-1 flex-col">
+    <div
+      className="relative flex h-full min-h-0 flex-1 flex-col"
+      onClick={onTapLyrics}
+    >
       <div className="relative min-h-0 flex-1 overflow-hidden">
         {!nowPlaying.trackUri ? (
-          <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-white/60">
-            <Music2 className="h-8 w-8 text-white/35" />
-            <p className="text-sm font-semibold text-white/85">{t("nothingPlaying")}</p>
-            <p className="max-w-xs text-xs text-white/55">{t("nothingPlayingHint")}</p>
+          <div className="flex h-full flex-col items-center justify-center gap-2.5 px-6 text-center text-white/65">
+            <Music2 className="h-9 w-9 text-white/35" />
+            <p className="text-base font-semibold text-white/85">{t("nothingPlaying")}</p>
+            <p className="max-w-xs text-sm text-white/60">{t("nothingPlayingHint")}</p>
           </div>
         ) : lyrics?.status === "loading" ? (
-          <div className="flex h-full flex-col items-center justify-center gap-3 text-sm text-white/65">
-            <Loader2 className="h-5 w-5 animate-spin text-white/80" />
+          <div className="flex h-full flex-col items-center justify-center gap-3 text-base text-white/70">
+            <Loader2 className="h-6 w-6 animate-spin text-white/85" />
             <span>{t("lyricsLoading")}</span>
           </div>
         ) : hasSyncedLyrics ? (
@@ -547,12 +558,15 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
               {autoscrollPaused && (
                 <button
                   type="button"
-                  onClick={handleResumeAutoscroll}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleResumeAutoscroll();
+                  }}
                   aria-label={t("lyricsResumeAutoscroll")}
                   title={t("lyricsResumeAutoscroll")}
-                  className="absolute bottom-2 right-2 z-10 flex h-9 w-9 items-center justify-center rounded-full bg-white/[0.18] text-white shadow-lg backdrop-blur-md transition hover:scale-105 hover:bg-white/[0.28] active:scale-95"
+                  className="absolute bottom-2.5 right-2 z-10 flex h-10 w-10 items-center justify-center rounded-full bg-white/[0.20] text-white shadow-lg backdrop-blur-md transition hover:scale-105 hover:bg-white/[0.30] active:scale-95"
                 >
-                  <Focus className="h-4 w-4" />
+                  <Focus className="h-5 w-5" />
                 </button>
               )}
             </div>
@@ -561,27 +575,27 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
           </div>
         ) : hasPlainLyrics ? (
           <div className="apple-scroll-fade h-full overflow-y-auto px-1 py-3">
-            <p className="mb-3 text-[11px] font-medium uppercase tracking-wider text-white/55">
+            <p className="mb-3 text-xs font-medium uppercase tracking-wider text-white/55">
               {t("lyricsUnsyncedNotice")}
             </p>
-            <div className="space-y-3 text-xl font-bold leading-snug text-white/90 sm:text-2xl">
+            <div className="space-y-3.5 text-2xl font-bold leading-snug text-white/95 sm:text-3xl">
               {plainLines.map((line, idx) =>
                 line.trim() ? (
                   <p key={idx}>{line}</p>
                 ) : (
-                  <div key={idx} className="h-2" />
+                  <div key={idx} className="h-2.5" />
                 )
               )}
             </div>
             <div className="mt-5">{renderAttribution(false)}</div>
           </div>
         ) : (
-          <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-white/60">
-            <Music2 className="h-8 w-8 text-white/35" />
-            <p className="text-sm font-semibold text-white/85">
+          <div className="flex h-full flex-col items-center justify-center gap-2.5 px-6 text-center text-white/65">
+            <Music2 className="h-9 w-9 text-white/35" />
+            <p className="text-base font-semibold text-white/85">
               {lyrics?.status === "error" ? t("lyricsError") : t("lyricsNotFound")}
             </p>
-            <p className="max-w-xs text-xs text-white/55">{t("lyricsNotFoundHint")}</p>
+            <p className="max-w-xs text-sm text-white/60">{t("lyricsNotFoundHint")}</p>
           </div>
         )}
       </div>

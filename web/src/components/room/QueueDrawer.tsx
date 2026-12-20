@@ -108,7 +108,7 @@ const TrackRowContent = memo(function TrackRowContent({
         isOptimistic ? "opacity-80" : ""
       }`}
     >
-      <div className="relative h-11 w-11 shrink-0 overflow-hidden rounded-lg bg-white/10 shadow-sm">
+      <div className="relative h-12 w-12 shrink-0 overflow-hidden rounded-xl bg-white/10 shadow-sm">
         {item.albumArtUrl ? (
           <img
             src={item.albumArtUrl}
@@ -133,7 +133,7 @@ const TrackRowContent = memo(function TrackRowContent({
 
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5">
-          <p className="truncate text-sm font-semibold text-white">
+          <p className="truncate text-[15px] font-semibold text-white">
             {item.title || t("unknownTrack")}
           </p>
           {isLocked && (
@@ -142,7 +142,7 @@ const TrackRowContent = memo(function TrackRowContent({
             </span>
           )}
         </div>
-        <p className="truncate text-xs text-white/65">
+        <p className="truncate text-[13px] text-white/70">
           {item.artist || t("unknownArtist")}
           <span className="text-white/45">
             {" "}
@@ -477,7 +477,7 @@ export const QueueDrawer = memo(function QueueDrawer({
       {/* Inline Apple Music-style Search Bar right at the top of Queue */}
       <div className="mb-3 shrink-0">
         <div
-          className={`flex items-center gap-2.5 rounded-2xl bg-white/[0.14] px-3.5 py-2.5 backdrop-blur-md transition focus-within:bg-white/[0.20] ${
+          className={`flex items-center gap-2.5 rounded-2xl bg-white/[0.15] px-4 py-3 backdrop-blur-md transition focus-within:bg-white/[0.20] ${
             queueingBlockedReason ? "opacity-70" : ""
           }`}
         >
@@ -493,7 +493,7 @@ export const QueueDrawer = memo(function QueueDrawer({
             disabled={Boolean(queueingBlockedReason)}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={queueingBlockedReason || t("searchPlaceholder")}
-            className="w-full bg-transparent text-sm text-white placeholder:text-white/55 outline-none disabled:cursor-not-allowed"
+            className="w-full bg-transparent text-base text-white placeholder:text-white/60 outline-none disabled:cursor-not-allowed"
           />
           {searching && <Loader2 className="h-4 w-4 shrink-0 animate-spin text-white/65" />}
           {query && (
@@ -539,11 +539,11 @@ export const QueueDrawer = memo(function QueueDrawer({
                       src={track.albumArtUrl}
                       alt={track.title}
                       loading="lazy"
-                      className="h-11 w-11 shrink-0 rounded-lg object-cover shadow-sm"
+                      className="h-12 w-12 shrink-0 rounded-xl object-cover shadow-sm"
                     />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
-                        <p className="truncate text-sm font-semibold text-white">
+                        <p className="truncate text-[15px] font-semibold text-white">
                           {track.title}
                         </p>
                         {track.isExplicit && (
@@ -552,7 +552,7 @@ export const QueueDrawer = memo(function QueueDrawer({
                           </span>
                         )}
                       </div>
-                      <p className="truncate text-xs text-white/65">
+                      <p className="truncate text-[13px] text-white/70">
                         {track.artist}{" "}
                         <span className="tabular-nums text-white/45">
                           · {formatDuration(track.durationMs)}
@@ -607,7 +607,7 @@ export const QueueDrawer = memo(function QueueDrawer({
           {/* Section Header (Apple Music Continue Playing style) */}
           <div className="mb-2 flex shrink-0 flex-wrap items-center justify-between gap-2 px-1">
             <div className="flex items-center gap-2">
-              <h3 className="text-base font-bold tracking-tight text-white">{t("upNext")}</h3>
+              <h3 className="text-lg font-bold tracking-tight text-white">{t("upNext")}</h3>
               {!isPrivileged && permissions.allowGuestQueue && (
                 <span className="tabular-nums rounded-full bg-white/[0.12] px-2 py-0.5 text-[11px] font-medium text-white/75">
                   {guestOwnedCount}/{permissions.maxQueuedPerGuest}

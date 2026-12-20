@@ -1011,6 +1011,45 @@ export function App() {
       : "lyrics"
     : activeMode;
 
+  // Auto-hide upper controls (scrubber + playback/Vote Skip) after 3.5s while reading lyrics on portrait mobile
+  const [lyricsControlsVisible, setLyricsControlsVisible] = useState(true);
+  const lyricsHideTimerRef = useRef<number | null>(null);
+
+  const clearLyricsHideTimer = useCallback(() => {
+    if (lyricsHideTimerRef.current !== null) {
+      window.clearTimeout(lyricsHideTimerRef.current);
+      lyricsHideTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleLyricsAutoHide = useCallback(() => {
+    clearLyricsHideTimer();
+    if (!isWideSplit && activeMode === "lyrics") {
+      lyricsHideTimerRef.current = window.setTimeout(() => {
+        setLyricsControlsVisible(false);
+      }, 3500);
+    }
+  }, [clearLyricsHideTimer, isWideSplit, activeMode]);
+
+  const revealLyricsControls = useCallback(() => {
+    setLyricsControlsVisible(true);
+    scheduleLyricsAutoHide();
+  }, [scheduleLyricsAutoHide]);
+
+  useEffect(() => {
+    if (!isWideSplit && activeMode === "lyrics") {
+      setLyricsControlsVisible(true);
+      scheduleLyricsAutoHide();
+    } else {
+      clearLyricsHideTimer();
+      setLyricsControlsVisible(true);
+    }
+    return clearLyricsHideTimer;
+  }, [isWideSplit, activeMode, scheduleLyricsAutoHide, clearLyricsHideTimer]);
+
+  const hideUpperControls =
+    !isWideSplit && activeMode === "lyrics" && !lyricsControlsVisible;
+
   const handleToggleMode = useCallback(
     (mode: "lyrics" | "queue") => {
       if (isWideSplit) {
@@ -1050,22 +1089,26 @@ export function App() {
           className={`relative z-10 flex h-dvh w-full flex-col overflow-hidden ${
             isCompactHeight
               ? "px-4 pb-[max(0.65rem,env(safe-area-inset-bottom))] pt-[max(0.5rem,env(safe-area-inset-top))] sm:px-6"
-              : "px-5 pb-[max(1.1rem,env(safe-area-inset-bottom))] pt-[max(0.75rem,env(safe-area-inset-top))] sm:px-8"
+              : "px-5 pb-[max(1.1rem,env(safe-area-inset-bottom))] pt-[max(0.85rem,env(safe-area-inset-top))] sm:px-8"
           }`}
         >
           {/* Minimal Top Status Strip */}
           <header
             className={`mx-auto flex w-full max-w-6xl shrink-0 items-center justify-between gap-3 ${
-              isCompactHeight ? "pb-1.5" : "pb-2"
+              isCompactHeight ? "pb-1.5" : "pb-2.5"
             }`}
           >
-            <div className="flex min-w-0 items-center gap-2 text-xs text-white/80">
+            <div
+              className={`flex min-w-0 items-center gap-2 text-white/85 ${
+                isCompactHeight ? "text-xs" : "text-[13px]"
+              }`}
+            >
               <span className="truncate font-semibold tracking-tight text-white">
                 {snapshot?.roomName || t("appName")}
               </span>
               <span
                 title={connStatus === "connected" ? t("connected") : t("connecting")}
-                className={`inline-flex h-1.5 w-1.5 shrink-0 rounded-full ${
+                className={`inline-flex h-2 w-2 shrink-0 rounded-full ${
                   connStatus === "connected"
                     ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]"
                     : connStatus === "offline"
@@ -1074,8 +1117,8 @@ export function App() {
                 }`}
               />
               {snapshot && (
-                <span className="inline-flex shrink-0 items-center gap-1 text-white/60">
-                  <Users className="h-3 w-3" />
+                <span className="inline-flex shrink-0 items-center gap-1 text-white/65">
+                  <Users className="h-3.5 w-3.5" />
                   <span className="tabular-nums">{activeMemberCount}</span>
                 </span>
               )}
@@ -1085,7 +1128,9 @@ export function App() {
               type="button"
               onClick={() => setLocale(locale === "en" ? "id" : "en")}
               aria-label="Toggle language"
-              className="shrink-0 rounded-full bg-white/[0.14] px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-white/85 backdrop-blur-md transition hover:bg-white/[0.24] hover:text-white"
+              className={`shrink-0 rounded-full bg-white/[0.15] font-semibold uppercase tracking-wide text-white/90 backdrop-blur-md transition hover:bg-white/[0.25] hover:text-white ${
+                isCompactHeight ? "px-2.5 py-0.5 text-[11px]" : "px-3 py-1 text-xs"
+              }`}
             >
               {locale}
             </button>
@@ -1111,7 +1156,7 @@ export function App() {
           {/* Full-Bleed Apple Music Stage */}
           {snapshot ? (
             isWideSplit ? (
-              /* Rotated Landscape & Desktop Split: Album Art + Controls Left, Lyrics / Queue Right */
+              /* Rotated Landscape & Desktop Split: Album Art + Controls Left, Smooth Lyrics / Queue Right */
               <main
                 className={`mx-auto flex min-h-0 w-full max-w-6xl flex-1 items-stretch ${
                   isCompactHeight ? "gap-6" : "gap-10 lg:gap-14"
@@ -1143,91 +1188,17 @@ export function App() {
                   </div>
                 </div>
 
-                <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-                  {effectiveDockMode === "queue" ? (
-                    <QueueDrawer
-                      queue={snapshot.queue}
-                      autoplayPreview={snapshot.autoplayPreview ?? []}
-                      members={snapshot.members}
-                      permissions={snapshot.permissions}
-                      role={session.role}
-                      memberId={session.memberId}
-                      nowPlayingUri={snapshot.nowPlaying.trackUri}
-                      isMuted={isMuted}
-                      onSearch={handleSearch}
-                      onEnqueue={handleEnqueue}
-                      onApprove={handleApprove}
-                      onReject={handleReject}
-                      onRemove={handleRemove}
-                      onPlayNext={handlePlayNext}
-                      onMove={handleMove}
-                      onClearQueue={handleClearQueue}
-                      onReorder={handleReorder}
-                    />
-                  ) : (
-                    <BraccatoLyricsPanel
-                      nowPlaying={snapshot.nowPlaying}
-                      lyrics={snapshot.lyrics ?? null}
-                      role={session.role}
-                      onSeek={
-                        isPrivileged
-                          ? (positionMs) => {
-                              void handlePlaybackAction("seek", { positionMs });
-                            }
-                          : undefined
-                      }
-                    />
-                  )}
-                </div>
-              </main>
-            ) : (
-              /* Portrait Phone Full-Bleed Layout */
-              <main className="mx-auto flex min-h-0 w-full max-w-[430px] flex-1 flex-col">
-                {activeMode === "artwork" ? (
-                  <div className="my-auto flex w-full flex-col gap-5 py-2">
-                    <NowPlayingArtwork
-                      nowPlaying={snapshot.nowPlaying}
-                      onOpenQr={() => setQrOpen(true)}
-                      onLeave={handleLeave}
-                    />
-                    <PlayerDock
-                      nowPlaying={snapshot.nowPlaying}
-                      activeDeviceName={snapshot.activeDeviceName}
-                      permissions={snapshot.permissions}
-                      role={session.role}
-                      memberId={session.memberId}
-                      activeMemberCount={activeMemberCount}
-                      activeMode={effectiveDockMode}
-                      upNextCount={upNextCount}
-                      onToggleMode={handleToggleMode}
-                      onOpenAirplay={() => setHostDrawerOpen(true)}
-                      onPlaybackAction={handlePlaybackAction}
-                      onVoteSkip={handleVoteSkip}
-                    />
-                  </div>
-                ) : (
-                  <>
-                    <MiniPlayerHeader
-                      nowPlaying={snapshot.nowPlaying}
-                      onReturnToArtwork={() => setActiveMode("artwork")}
-                      onOpenQr={() => setQrOpen(true)}
-                      onLeave={handleLeave}
-                    />
-                    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                      {activeMode === "lyrics" ? (
-                        <BraccatoLyricsPanel
-                          nowPlaying={snapshot.nowPlaying}
-                          lyrics={snapshot.lyrics ?? null}
-                          role={session.role}
-                          onSeek={
-                            isPrivileged
-                              ? (positionMs) => {
-                                  void handlePlaybackAction("seek", { positionMs });
-                                }
-                              : undefined
-                          }
-                        />
-                      ) : (
+                <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                  <AnimatePresence mode="wait" initial={false}>
+                    {effectiveDockMode === "queue" ? (
+                      <motion.div
+                        key="landscape-queue"
+                        initial={{ opacity: 0, y: 12 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: -10 }}
+                        transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+                        className="flex min-h-0 flex-1 flex-col"
+                      >
                         <QueueDrawer
                           queue={snapshot.queue}
                           autoplayPreview={snapshot.autoplayPreview ?? []}
@@ -1247,26 +1218,142 @@ export function App() {
                           onClearQueue={handleClearQueue}
                           onReorder={handleReorder}
                         />
-                      )}
-                    </div>
-                    <div className="shrink-0 pt-2">
-                      <PlayerDock
-                        nowPlaying={snapshot.nowPlaying}
-                        activeDeviceName={snapshot.activeDeviceName}
-                        permissions={snapshot.permissions}
-                        role={session.role}
-                        memberId={session.memberId}
-                        activeMemberCount={activeMemberCount}
-                        activeMode={effectiveDockMode}
-                        upNextCount={upNextCount}
-                        onToggleMode={handleToggleMode}
-                        onOpenAirplay={() => setHostDrawerOpen(true)}
-                        onPlaybackAction={handlePlaybackAction}
-                        onVoteSkip={handleVoteSkip}
-                      />
-                    </div>
-                  </>
-                )}
+                      </motion.div>
+                    ) : (
+                      <motion.div
+                        key="landscape-lyrics"
+                        initial={{ opacity: 0, y: 12 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: -10 }}
+                        transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+                        className="flex min-h-0 flex-1 flex-col"
+                      >
+                        <BraccatoLyricsPanel
+                          nowPlaying={snapshot.nowPlaying}
+                          lyrics={snapshot.lyrics ?? null}
+                          role={session.role}
+                          onSeek={
+                            isPrivileged
+                              ? (positionMs) => {
+                                  void handlePlaybackAction("seek", { positionMs });
+                                }
+                              : undefined
+                          }
+                        />
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+              </main>
+            ) : (
+              /* Portrait Mobile Full-Bleed Layout: Smooth Page Transitions Above a Stationary PlayerDock */
+              <main className="mx-auto flex min-h-0 w-full max-w-[440px] flex-1 flex-col">
+                <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+                  <AnimatePresence mode="wait" initial={false}>
+                    {activeMode === "artwork" ? (
+                      <motion.div
+                        key="portrait-artwork"
+                        initial={{ opacity: 0, scale: 0.97, y: 10 }}
+                        animate={{ opacity: 1, scale: 1, y: 0 }}
+                        exit={{ opacity: 0, scale: 0.97, y: -10 }}
+                        transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+                        className="flex min-h-0 flex-1 flex-col justify-center pb-3"
+                      >
+                        <NowPlayingArtwork
+                          nowPlaying={snapshot.nowPlaying}
+                          onOpenQr={() => setQrOpen(true)}
+                          onLeave={handleLeave}
+                        />
+                      </motion.div>
+                    ) : activeMode === "lyrics" ? (
+                      <motion.div
+                        key="portrait-lyrics"
+                        initial={{ opacity: 0, y: 14 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: -10 }}
+                        transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+                        className="flex min-h-0 flex-1 flex-col"
+                      >
+                        <MiniPlayerHeader
+                          nowPlaying={snapshot.nowPlaying}
+                          onReturnToArtwork={() => setActiveMode("artwork")}
+                          onOpenQr={() => setQrOpen(true)}
+                          onLeave={handleLeave}
+                        />
+                        <BraccatoLyricsPanel
+                          nowPlaying={snapshot.nowPlaying}
+                          lyrics={snapshot.lyrics ?? null}
+                          role={session.role}
+                          onTapLyrics={revealLyricsControls}
+                          onSeek={
+                            isPrivileged
+                              ? (positionMs) => {
+                                  void handlePlaybackAction("seek", { positionMs });
+                                }
+                              : undefined
+                          }
+                        />
+                      </motion.div>
+                    ) : (
+                      <motion.div
+                        key="portrait-queue"
+                        initial={{ opacity: 0, y: 14 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: -10 }}
+                        transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+                        className="flex min-h-0 flex-1 flex-col"
+                      >
+                        <MiniPlayerHeader
+                          nowPlaying={snapshot.nowPlaying}
+                          onReturnToArtwork={() => setActiveMode("artwork")}
+                          onOpenQr={() => setQrOpen(true)}
+                          onLeave={handleLeave}
+                        />
+                        <QueueDrawer
+                          queue={snapshot.queue}
+                          autoplayPreview={snapshot.autoplayPreview ?? []}
+                          members={snapshot.members}
+                          permissions={snapshot.permissions}
+                          role={session.role}
+                          memberId={session.memberId}
+                          nowPlayingUri={snapshot.nowPlaying.trackUri}
+                          isMuted={isMuted}
+                          onSearch={handleSearch}
+                          onEnqueue={handleEnqueue}
+                          onApprove={handleApprove}
+                          onReject={handleReject}
+                          onRemove={handleRemove}
+                          onPlayNext={handlePlayNext}
+                          onMove={handleMove}
+                          onClearQueue={handleClearQueue}
+                          onReorder={handleReorder}
+                        />
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+
+                {/* Single Stationary PlayerDock pinned at bottom across Artwork, Lyrics, and Queue */}
+                <div className="shrink-0 pt-2">
+                  <PlayerDock
+                    nowPlaying={snapshot.nowPlaying}
+                    activeDeviceName={snapshot.activeDeviceName}
+                    permissions={snapshot.permissions}
+                    role={session.role}
+                    memberId={session.memberId}
+                    activeMemberCount={activeMemberCount}
+                    activeMode={effectiveDockMode}
+                    upNextCount={upNextCount}
+                    hideUpperControls={hideUpperControls}
+                    onUserInteract={
+                      activeMode === "lyrics" ? revealLyricsControls : undefined
+                    }
+                    onToggleMode={handleToggleMode}
+                    onOpenAirplay={() => setHostDrawerOpen(true)}
+                    onPlaybackAction={handlePlaybackAction}
+                    onVoteSkip={handleVoteSkip}
+                  />
+                </div>
               </main>
             )
           ) : (

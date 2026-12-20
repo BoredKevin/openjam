@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
 import {
   Airplay,
   FastForward,
@@ -26,6 +27,9 @@ interface PlayerDockProps {
   activeMode: PlayerViewMode;
   upNextCount: number;
   compact?: boolean;
+  /** When true (auto-hidden while reading lyrics on portrait mobile), collapses scrubber/transport/volume while keeping the bottom 3-icon bar stationary. */
+  hideUpperControls?: boolean;
+  onUserInteract?: () => void;
   onToggleMode: (mode: "lyrics" | "queue") => void;
   onOpenAirplay: () => void;
   onPlaybackAction: (
@@ -49,6 +53,7 @@ interface PlaybackScrubberProps {
   updatedAt: number;
   disabled: boolean;
   onSeek: (targetMs: number) => void;
+  onInteract?: () => void;
 }
 
 /**
@@ -62,6 +67,7 @@ const PlaybackScrubber = memo(function PlaybackScrubber({
   updatedAt,
   disabled,
   onSeek,
+  onInteract,
 }: PlaybackScrubberProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const draggingRef = useRef<number | null>(null);
@@ -150,7 +156,9 @@ const PlaybackScrubber = memo(function PlaybackScrubber({
         max={Math.max(1, durationMs)}
         defaultValue={positionMs}
         disabled={disabled}
+        onPointerDown={onInteract}
         onChange={(e) => {
+          onInteract?.();
           const val = Number(e.target.value);
           draggingRef.current = val;
           syncDom(val);
@@ -161,7 +169,11 @@ const PlaybackScrubber = memo(function PlaybackScrubber({
         aria-label="Playback position"
         className="apple-slider w-full"
       />
-      <div className="tabular-nums -mt-0.5 flex justify-between text-[11px] font-medium text-white/60">
+      <div
+        className={`tabular-nums flex justify-between text-xs font-medium ${
+          disabled ? "text-white/40" : "text-white/65"
+        }`}
+      >
         <span>{formatTime(displaySec * 1000)}</span>
         <span>-{formatTime(remainingMs)}</span>
       </div>
@@ -179,6 +191,8 @@ export const PlayerDock = memo(function PlayerDock({
   activeMode,
   upNextCount,
   compact = false,
+  hideUpperControls = false,
+  onUserInteract,
   onToggleMode,
   onOpenAirplay,
   onPlaybackAction,
@@ -197,6 +211,7 @@ export const PlayerDock = memo(function PlayerDock({
 
   const commitVolume = (targetVol: number) => {
     volumeDraggingRef.current = false;
+    onUserInteract?.();
     void onPlaybackAction("volume", { volumePercent: targetVol });
   };
 
@@ -207,129 +222,165 @@ export const PlayerDock = memo(function PlayerDock({
     Math.ceil(Math.max(1, activeMemberCount) * permissions.voteSkipRatio)
   );
   const canAdjustVolume = isPrivileged || permissions.allowGuestVolume;
-  const showTransportRow =
-    isPrivileged ||
-    permissions.allowGuestSkip === "anyone" ||
-    permissions.allowGuestSkip === "vote";
 
   return (
-    <div className="w-full shrink-0">
-      {/* Apple Music Scrubber */}
-      <PlaybackScrubber
-        positionMs={nowPlaying.positionMs}
-        durationMs={nowPlaying.durationMs}
-        isPlaying={nowPlaying.isPlaying}
-        updatedAt={nowPlaying.syncedAtLocalMs ?? nowPlaying.updatedAt}
-        disabled={!isPrivileged || !hasTrack}
-        onSeek={(targetMs) => void onPlaybackAction("seek", { positionMs: targetMs })}
-      />
+    <div
+      className="w-full shrink-0"
+      onPointerDownCapture={onUserInteract}
+    >
+      {/* Collapsible Upper Controls (auto-hides while reading lyrics in portrait, expands on tap) */}
+      <AnimatePresence initial={false}>
+        {!hideUpperControls && (
+          <motion.div
+            key="upper-controls"
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+            className="overflow-hidden"
+          >
+            <div className={compact ? "pb-2" : "pb-4"}>
+              {/* Apple Music Scrubber (grayed out for guests) */}
+              <PlaybackScrubber
+                positionMs={nowPlaying.positionMs}
+                durationMs={nowPlaying.durationMs}
+                isPlaying={nowPlaying.isPlaying}
+                updatedAt={nowPlaying.syncedAtLocalMs ?? nowPlaying.updatedAt}
+                disabled={!isPrivileged || !hasTrack}
+                onSeek={(targetMs) => void onPlaybackAction("seek", { positionMs: targetMs })}
+                onInteract={onUserInteract}
+              />
 
-      {/* Transport Controls (Host/Co-Host) or Vote Skip (Guest) */}
-      {showTransportRow && (
-        <div
-          className={`flex items-center justify-center ${
-            compact ? "mt-1.5 min-h-[2.5rem]" : "mt-3 min-h-[3rem]"
-          }`}
-        >
-          {isPrivileged ? (
-            <div className={`flex items-center justify-center ${compact ? "gap-7" : "gap-10"}`}>
-              <button
-                type="button"
-                onClick={() => void onPlaybackAction("prev")}
-                aria-label="Previous"
-                className={`flex items-center justify-center rounded-full text-white transition active:scale-90 hover:bg-white/10 ${
-                  compact ? "h-10 w-10" : "h-12 w-12"
+              {/* Fixed-height Transport / Vote Skip Slot — identical height for host & guest so bottom controls never shift */}
+              <div
+                className={`flex items-center justify-center ${
+                  compact ? "mt-2 h-11" : "mt-3.5 h-14"
                 }`}
               >
-                <SkipBack className={`${compact ? "h-5 w-5" : "h-7 w-7"} fill-current`} />
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  void onPlaybackAction(nowPlaying.isPlaying ? "pause" : "play")
-                }
-                aria-label={nowPlaying.isPlaying ? "Pause" : "Play"}
-                className={`flex items-center justify-center rounded-full text-white transition active:scale-90 hover:bg-white/10 ${
-                  compact ? "h-11 w-11" : "h-14 w-14"
-                }`}
-              >
-                {nowPlaying.isPlaying ? (
-                  <Pause className={`${compact ? "h-7 w-7" : "h-9 w-9"} fill-current`} />
+                {isPrivileged ? (
+                  <div
+                    className={`flex items-center justify-center ${
+                      compact ? "gap-7" : "gap-11"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void onPlaybackAction("prev")}
+                      aria-label="Previous"
+                      className={`flex items-center justify-center rounded-full text-white transition active:scale-90 hover:bg-white/10 ${
+                        compact ? "h-10 w-10" : "h-12 w-12"
+                      }`}
+                    >
+                      <SkipBack className={`${compact ? "h-5 w-5" : "h-8 w-8"} fill-current`} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void onPlaybackAction(nowPlaying.isPlaying ? "pause" : "play")
+                      }
+                      aria-label={nowPlaying.isPlaying ? "Pause" : "Play"}
+                      className={`flex items-center justify-center rounded-full text-white transition active:scale-90 hover:bg-white/10 ${
+                        compact ? "h-11 w-11" : "h-14 w-14"
+                      }`}
+                    >
+                      {nowPlaying.isPlaying ? (
+                        <Pause className={`${compact ? "h-7 w-7" : "h-10 w-10"} fill-current`} />
+                      ) : (
+                        <Play
+                          className={`ml-0.5 ${compact ? "h-7 w-7" : "h-10 w-10"} fill-current`}
+                        />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void onPlaybackAction("next")}
+                      aria-label="Next"
+                      className={`flex items-center justify-center rounded-full text-white transition active:scale-90 hover:bg-white/10 ${
+                        compact ? "h-10 w-10" : "h-12 w-12"
+                      }`}
+                    >
+                      <SkipForward className={`${compact ? "h-5 w-5" : "h-8 w-8"} fill-current`} />
+                    </button>
+                  </div>
+                ) : permissions.allowGuestSkip === "anyone" ? (
+                  <button
+                    type="button"
+                    onClick={() => void onPlaybackAction("next")}
+                    disabled={!hasTrack}
+                    className={`inline-flex items-center gap-2.5 rounded-full bg-white/[0.18] font-semibold text-white backdrop-blur-md transition hover:bg-white/[0.26] active:scale-95 disabled:opacity-45 ${
+                      compact ? "h-9 px-5 text-xs" : "h-12 px-7 text-[15px]"
+                    }`}
+                  >
+                    <FastForward className="h-4 w-4 fill-current" />
+                    <span>{t("skipNow")}</span>
+                  </button>
+                ) : permissions.allowGuestSkip === "vote" ? (
+                  <button
+                    type="button"
+                    onClick={() => void onVoteSkip()}
+                    disabled={!hasTrack || hasVoted}
+                    className={`tabular-nums inline-flex items-center gap-2.5 rounded-full font-semibold backdrop-blur-md transition active:scale-95 disabled:cursor-default ${
+                      compact ? "h-9 px-5 text-xs" : "h-12 px-7 text-[15px]"
+                    } ${
+                      hasVoted
+                        ? "bg-white text-neutral-950"
+                        : "bg-white/[0.18] text-white hover:bg-white/[0.26] disabled:opacity-45"
+                    }`}
+                  >
+                    <FastForward className="h-4 w-4 fill-current" />
+                    <span>
+                      {hasVoted ? t("votedSkip") : t("voteSkip")} ({nowPlaying.skipVotes.length}/
+                      {requiredVotes})
+                    </span>
+                  </button>
                 ) : (
-                  <Play className={`ml-0.5 ${compact ? "h-7 w-7" : "h-9 w-9"} fill-current`} />
+                  /* Fixed-height muted placeholder so layout never shifts when guest skip is disabled */
+                  <button
+                    type="button"
+                    disabled
+                    className={`inline-flex items-center gap-2 rounded-full bg-white/[0.08] font-semibold text-white/35 ${
+                      compact ? "h-9 px-5 text-xs" : "h-12 px-7 text-[15px]"
+                    }`}
+                  >
+                    <FastForward className="h-4 w-4" />
+                    <span>{t("voteSkip")}</span>
+                  </button>
                 )}
-              </button>
-              <button
-                type="button"
-                onClick={() => void onPlaybackAction("next")}
-                aria-label="Next"
-                className={`flex items-center justify-center rounded-full text-white transition active:scale-90 hover:bg-white/10 ${
-                  compact ? "h-10 w-10" : "h-12 w-12"
-                }`}
-              >
-                <SkipForward className={`${compact ? "h-5 w-5" : "h-7 w-7"} fill-current`} />
-              </button>
+              </div>
+
+              {/* Apple Music Volume Bar */}
+              {canAdjustVolume && (
+                <div className={`flex w-full items-center gap-3 ${compact ? "mt-2" : "mt-3.5"}`}>
+                  <Volume1 className="h-4 w-4 shrink-0 text-white/60" />
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={volume}
+                    style={{ "--progress": `${volume}%` } as React.CSSProperties}
+                    onPointerDown={onUserInteract}
+                    onChange={(e) => {
+                      volumeDraggingRef.current = true;
+                      onUserInteract?.();
+                      setVolume(Number(e.target.value));
+                    }}
+                    onPointerUp={(e) => commitVolume(Number(e.currentTarget.value))}
+                    onKeyUp={(e) => commitVolume(Number(e.currentTarget.value))}
+                    aria-label="Volume"
+                    className="apple-slider w-full"
+                  />
+                  <Volume2 className="h-4 w-4 shrink-0 text-white/60" />
+                </div>
+              )}
             </div>
-          ) : permissions.allowGuestSkip === "anyone" ? (
-            <button
-              type="button"
-              onClick={() => void onPlaybackAction("next")}
-              disabled={!hasTrack}
-              className={`inline-flex items-center gap-2 rounded-full bg-white/[0.16] font-semibold text-white backdrop-blur-md transition hover:bg-white/[0.24] active:scale-95 disabled:opacity-45 ${
-                compact ? "px-4 py-1.5 text-xs" : "px-6 py-2.5 text-sm"
-              }`}
-            >
-              <FastForward className="h-4 w-4 fill-current" />
-              <span>{t("skipNow")}</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void onVoteSkip()}
-              disabled={!hasTrack || hasVoted}
-              className={`tabular-nums inline-flex items-center gap-2 rounded-full font-semibold backdrop-blur-md transition active:scale-95 disabled:cursor-default ${
-                compact ? "px-4 py-1.5 text-xs" : "px-6 py-2.5 text-sm"
-              } ${
-                hasVoted
-                  ? "bg-white text-neutral-950"
-                  : "bg-white/[0.16] text-white hover:bg-white/[0.24] disabled:opacity-45"
-              }`}
-            >
-              <FastForward className="h-4 w-4 fill-current" />
-              <span>
-                {hasVoted ? t("votedSkip") : t("voteSkip")} ({nowPlaying.skipVotes.length}/
-                {requiredVotes})
-              </span>
-            </button>
-          )}
-        </div>
-      )}
+          </motion.div>
+        )}
+      </AnimatePresence>
 
-      {/* Apple Music Volume Bar */}
-      {canAdjustVolume && (
-        <div className={`flex w-full items-center gap-3 ${compact ? "mt-1.5" : "mt-3"}`}>
-          <Volume1 className="h-3.5 w-3.5 shrink-0 text-white/60" />
-          <input
-            type="range"
-            min={0}
-            max={100}
-            value={volume}
-            style={{ "--progress": `${volume}%` } as React.CSSProperties}
-            onChange={(e) => {
-              volumeDraggingRef.current = true;
-              setVolume(Number(e.target.value));
-            }}
-            onPointerUp={(e) => commitVolume(Number(e.currentTarget.value))}
-            onKeyUp={(e) => commitVolume(Number(e.currentTarget.value))}
-            aria-label="Volume"
-            className="apple-slider w-full"
-          />
-          <Volume2 className="h-3.5 w-3.5 shrink-0 text-white/60" />
-        </div>
-      )}
-
-      {/* Apple Music 3-Icon Bottom Action Bar */}
-      <div className={`grid grid-cols-3 items-center ${compact ? "mt-2" : "mt-3.5"}`}>
+      {/* Stationary Bottom 3-Icon Action Bar (never changes vertical position) */}
+      <div
+        className={`grid grid-cols-3 items-center ${compact ? "h-11" : "h-14"}`}
+      >
         {/* Left: Lyrics Toggle */}
         <div className="flex justify-center">
           <button
@@ -339,14 +390,14 @@ export const PlayerDock = memo(function PlayerDock({
             aria-pressed={activeMode === "lyrics"}
             title={t("lyricsTab")}
             className={`flex items-center justify-center rounded-full transition active:scale-95 ${
-              compact ? "h-9 w-9" : "h-10 w-10"
+              compact ? "h-10 w-10" : "h-12 w-12"
             } ${
               activeMode === "lyrics"
                 ? "bg-white/90 text-neutral-950 shadow-sm"
-                : "text-white/70 hover:bg-white/10 hover:text-white"
+                : "text-white/75 hover:bg-white/10 hover:text-white"
             }`}
           >
-            <MessageSquareQuote className={compact ? "h-4 w-4" : "h-5 w-5"} />
+            <MessageSquareQuote className={compact ? "h-5 w-5" : "h-6 w-6"} />
           </button>
         </div>
 
@@ -357,16 +408,20 @@ export const PlayerDock = memo(function PlayerDock({
             onClick={onOpenAirplay}
             aria-label={isPrivileged ? t("airplayHostSettings") : t("airplayUnlockHost")}
             title={isPrivileged ? t("airplayHostSettings") : t("airplayUnlockHost")}
-            className="group flex max-w-[165px] flex-col items-center justify-center gap-0.5 rounded-2xl px-2.5 py-1 text-center transition hover:bg-white/10 active:scale-95"
+            className="group flex max-w-[180px] flex-col items-center justify-center gap-0.5 rounded-2xl px-3 py-1.5 text-center transition hover:bg-white/10 active:scale-95"
           >
             <Airplay
-              className={`${compact ? "h-4 w-4" : "h-5 w-5"} transition ${
+              className={`${compact ? "h-5 w-5" : "h-6 w-6"} transition ${
                 isPrivileged
                   ? "text-white"
                   : "text-white/80 group-hover:text-white"
               }`}
             />
-            <span className="w-full truncate text-[10px] font-semibold leading-tight tracking-tight text-white/80 group-hover:text-white">
+            <span
+              className={`w-full truncate font-semibold leading-tight tracking-tight text-white/85 group-hover:text-white ${
+                compact ? "text-[10px]" : "text-xs"
+              }`}
+            >
               {activeDeviceName || t("noActiveSpeaker")}
             </span>
           </button>
@@ -381,16 +436,16 @@ export const PlayerDock = memo(function PlayerDock({
             aria-pressed={activeMode === "queue"}
             title={t("upNext")}
             className={`relative flex items-center justify-center rounded-full transition active:scale-95 ${
-              compact ? "h-9 w-9" : "h-10 w-10"
+              compact ? "h-10 w-10" : "h-12 w-12"
             } ${
               activeMode === "queue"
                 ? "bg-white/90 text-neutral-950 shadow-sm"
-                : "text-white/70 hover:bg-white/10 hover:text-white"
+                : "text-white/75 hover:bg-white/10 hover:text-white"
             }`}
           >
-            <ListMusic className={compact ? "h-4 w-4" : "h-5 w-5"} />
+            <ListMusic className={compact ? "h-5 w-5" : "h-6 w-6"} />
             {upNextCount > 0 && activeMode !== "queue" && (
-              <span className="tabular-nums absolute -right-1 -top-0.5 flex h-4 min-w-[1rem] items-center justify-center rounded-full bg-white/25 px-1 text-[10px] font-bold text-white backdrop-blur-md">
+              <span className="tabular-nums absolute -right-0.5 top-0 flex h-4.5 min-w-[1.125rem] items-center justify-center rounded-full bg-white/25 px-1 text-[10px] font-bold text-white backdrop-blur-md">
                 {upNextCount > 99 ? "99+" : upNextCount}
               </span>
             )}
