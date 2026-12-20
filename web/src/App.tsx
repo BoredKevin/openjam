@@ -1,30 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import {
-  Crown,
-  Globe,
-  Loader2,
-  Lock,
-  LogOut,
-  QrCode,
-  Search,
-  Users,
-  WifiOff,
-} from "lucide-react";
+import { Loader2, Users, WifiOff } from "lucide-react";
 import { AmbientBackdrop } from "./components/glass/AmbientBackdrop";
 import { GlassButton } from "./components/glass/GlassCard";
 import { NumericCodePad } from "./components/join/NumericCodePad";
 import { BraccatoLyricsPanel } from "./components/room/BraccatoLyricsPanel";
 import { HostControlDrawer } from "./components/room/HostControlDrawer";
-import { NowPlayingHero } from "./components/room/NowPlayingHero";
+import { MiniPlayerHeader, NowPlayingArtwork } from "./components/room/NowPlayingHero";
+import { PlayerDock, type PlayerViewMode } from "./components/room/PlayerDock";
 import { QrShareModal } from "./components/room/QrShareModal";
 import { QueueDrawer } from "./components/room/QueueDrawer";
-import { SearchSheet } from "./components/room/SearchSheet";
 import { useT } from "./i18n";
 import {
   ApiError,
   clearStoredSession,
-  formatRoomCode,
   HostClient,
   loadStoredSession,
   parseHashDeepLink,
@@ -103,9 +92,7 @@ export function App() {
 
   const [snapshot, setSnapshot] = useState<RoomSnapshot | null>(null);
   const [connStatus, setConnStatus] = useState<ConnectionStatus>("connecting");
-  const [mobileView, setMobileView] = useState<"player" | "lyrics" | "queue">("player");
-  const [desktopRightView, setDesktopRightView] = useState<"queue" | "lyrics">("queue");
-  const [searchOpen, setSearchOpen] = useState(false);
+  const [activeMode, setActiveMode] = useState<PlayerViewMode>("artwork");
   const [hostDrawerOpen, setHostDrawerOpen] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -991,14 +978,9 @@ export function App() {
   const upNextCount = snapshot
     ? snapshot.queue.filter((i) => i.status !== "pending_approval").length
     : 0;
-  const searchDisabledReason =
-    snapshot && !isPrivileged
-      ? isMuted
-        ? t("youAreMuted")
-        : !snapshot.permissions.allowGuestQueue
-          ? t("queueDisabled")
-          : null
-      : null;
+  const handleToggleMode = useCallback((mode: "lyrics" | "queue") => {
+    setActiveMode((prev) => (prev === mode ? "artwork" : mode));
+  }, []);
 
   return (
     <div className="min-h-dvh text-white">
@@ -1015,94 +997,39 @@ export function App() {
           onJoin={(c, name) => void handleJoinByCode(c, name)}
         />
       ) : (
-        <div className="mx-auto flex min-h-dvh max-w-6xl flex-col px-4 pb-28 pt-4 sm:px-6 lg:pb-12">
-          {/* Top Glass Header */}
-          <header className="mb-4 flex items-center justify-between gap-3">
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
-                <h1 className="truncate text-base font-bold tracking-tight text-white sm:text-lg">
-                  {snapshot?.roomName || t("appName")}
-                </h1>
-                <span
-                  title={connStatus === "connected" ? t("connected") : t("connecting")}
-                  className={`inline-flex h-2 w-2 shrink-0 rounded-full ${
-                    connStatus === "connected"
-                      ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.65)]"
-                      : connStatus === "offline"
-                        ? "bg-red-400"
-                        : "animate-pulse bg-amber-400"
-                  }`}
-                />
-              </div>
-              <div className="mt-1 flex items-center gap-2 whitespace-nowrap text-xs font-medium text-white/55">
-                {displayRoomCode && (
-                  <button
-                    type="button"
-                    onClick={() => setQrOpen(true)}
-                    className="tabular-nums inline-flex items-center gap-1 rounded-full bg-white/[0.07] px-2 py-0.5 text-white/80 transition hover:bg-white/[0.14] hover:text-white"
-                    title={t("shareRoom")}
-                  >
-                    <span className="hidden sm:inline text-white/55">{t("roomCodeLabel")} ·</span>
-                    <span>{formatRoomCode(displayRoomCode)}</span>
-                  </button>
-                )}
-                {snapshot && (
-                  <span className="inline-flex items-center gap-1 text-white/50">
-                    <Users className="h-3 w-3 shrink-0" />
-                    <span className="tabular-nums">
-                      {activeMemberCount}
-                      <span className="hidden sm:inline"> {t("listeners")}</span>
-                    </span>
-                  </span>
-                )}
-              </div>
+        <div className="flex h-dvh w-full flex-col overflow-hidden px-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] pt-[max(0.75rem,env(safe-area-inset-top))] sm:px-8">
+          {/* Minimal Top Status Strip */}
+          <header className="mx-auto flex w-full max-w-6xl shrink-0 items-center justify-between gap-3 pb-2">
+            <div className="flex min-w-0 items-center gap-2 text-xs text-white/75">
+              <span className="truncate font-semibold tracking-tight text-white/90">
+                {snapshot?.roomName || t("appName")}
+              </span>
+              <span
+                title={connStatus === "connected" ? t("connected") : t("connecting")}
+                className={`inline-flex h-1.5 w-1.5 shrink-0 rounded-full ${
+                  connStatus === "connected"
+                    ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]"
+                    : connStatus === "offline"
+                      ? "bg-red-400"
+                      : "animate-pulse bg-amber-400"
+                }`}
+              />
+              {snapshot && (
+                <span className="inline-flex shrink-0 items-center gap-1 text-white/55">
+                  <Users className="h-3 w-3" />
+                  <span className="tabular-nums">{activeMemberCount}</span>
+                </span>
+              )}
             </div>
 
-            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-              <GlassButton
-                size="sm"
-                variant="glass"
-                onClick={() => setLocale(locale === "en" ? "id" : "en")}
-                aria-label="Toggle language"
-                className="h-9 min-w-[2.25rem] px-2.5 sm:px-3"
-              >
-                <Globe className="hidden h-3.5 w-3.5 sm:inline" />
-                <span className="text-xs font-semibold uppercase tracking-wide">{locale}</span>
-              </GlassButton>
-              <GlassButton
-                size="sm"
-                variant="glass"
-                onClick={() => setQrOpen(true)}
-                aria-label={t("shareRoom")}
-                className="h-9 w-9 p-0 sm:w-auto sm:px-3.5"
-              >
-                <QrCode className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
-                <span className="hidden sm:inline">{t("shareRoom")}</span>
-              </GlassButton>
-              <GlassButton
-                size="sm"
-                variant={isPrivileged ? "primary" : "glass"}
-                onClick={() => setHostDrawerOpen(true)}
-                aria-label={t("hostControls")}
-                className="h-9 w-9 p-0 sm:w-auto sm:px-3.5"
-              >
-                {isPrivileged ? (
-                  <Crown className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
-                ) : (
-                  <Lock className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
-                )}
-                <span className="hidden sm:inline">{t("hostControls")}</span>
-              </GlassButton>
-              <GlassButton
-                size="sm"
-                variant="glass"
-                onClick={handleLeave}
-                aria-label={t("leaveRoom")}
-                className="h-9 w-9 p-0 text-white/70 hover:border-red-400/30 hover:bg-red-500/15 hover:text-red-200"
-              >
-                <LogOut className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
-              </GlassButton>
-            </div>
+            <button
+              type="button"
+              onClick={() => setLocale(locale === "en" ? "id" : "en")}
+              aria-label="Toggle language"
+              className="shrink-0 rounded-full bg-white/[0.12] px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-white/80 backdrop-blur-md transition hover:bg-white/[0.22] hover:text-white"
+            >
+              {locale}
+            </button>
           </header>
 
           {/* Reconnecting / Offline Pill */}
@@ -1112,7 +1039,7 @@ export function App() {
                 initial={{ opacity: 0, y: -8 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -8 }}
-                className="mb-4 flex items-center justify-center gap-2 rounded-full border border-amber-300/25 bg-amber-500/15 px-4 py-2 text-xs font-medium text-amber-100 backdrop-blur-lg"
+                className="mx-auto mb-2 flex shrink-0 items-center justify-center gap-2 rounded-full bg-amber-500/20 px-4 py-1.5 text-xs font-medium text-amber-100 backdrop-blur-lg"
               >
                 <WifiOff className="h-3.5 w-3.5" />
                 <span>
@@ -1122,139 +1049,109 @@ export function App() {
             )}
           </AnimatePresence>
 
-          {/* Mobile Segmented Switcher (< lg) */}
-          {snapshot && (
-            <div className="mb-4 grid grid-cols-3 gap-1 rounded-full border border-white/15 bg-white/[0.07] p-1 text-xs backdrop-blur-md lg:hidden">
-              <button
-                type="button"
-                onClick={() => setMobileView("player")}
-                className={`rounded-full py-2 font-semibold transition ${
-                  mobileView === "player"
-                    ? "bg-white text-neutral-950"
-                    : "text-white/65 hover:text-white"
-                }`}
-              >
-                {t("nowPlaying")}
-              </button>
-              <button
-                type="button"
-                onClick={() => setMobileView("lyrics")}
-                className={`rounded-full py-2 font-semibold transition ${
-                  mobileView === "lyrics"
-                    ? "bg-white text-neutral-950"
-                    : "text-white/65 hover:text-white"
-                }`}
-              >
-                {t("lyricsTab")}
-              </button>
-              <button
-                type="button"
-                onClick={() => setMobileView("queue")}
-                className={`tabular-nums rounded-full py-2 font-semibold transition ${
-                  mobileView === "queue"
-                    ? "bg-white text-neutral-950"
-                    : "text-white/65 hover:text-white"
-                }`}
-              >
-                {t("upNext")} ({upNextCount})
-              </button>
-            </div>
-          )}
-
-          {/* Main 2-Column Responsive Stage */}
+          {/* Full-Bleed Apple Music Stage */}
           {snapshot ? (
-            <main className="grid flex-1 grid-cols-1 gap-5 lg:grid-cols-12">
-              <div
-                className={`${mobileView === "player" ? "block" : "hidden"} lg:col-span-5 lg:block`}
-              >
-                <NowPlayingHero
-                  nowPlaying={snapshot.nowPlaying}
-                  activeDeviceName={snapshot.activeDeviceName}
-                  permissions={snapshot.permissions}
-                  role={session.role}
-                  memberId={session.memberId}
-                  activeMemberCount={activeMemberCount}
-                  onPlaybackAction={handlePlaybackAction}
-                  onVoteSkip={handleVoteSkip}
-                />
-              </div>
+            <main
+              className={`mx-auto flex min-h-0 w-full flex-1 flex-col ${
+                activeMode === "artwork"
+                  ? "max-w-[420px] justify-between lg:justify-center"
+                  : "max-w-[460px] lg:grid lg:max-w-6xl lg:grid-cols-12 lg:items-stretch lg:gap-12"
+              }`}
+            >
+              {/* Mobile Mini-Player Header (Lyrics & Queue modes) */}
+              {activeMode !== "artwork" && (
+                <div className="shrink-0 lg:hidden">
+                  <MiniPlayerHeader
+                    nowPlaying={snapshot.nowPlaying}
+                    onReturnToArtwork={() => setActiveMode("artwork")}
+                    onOpenQr={() => setQrOpen(true)}
+                    onLeave={handleLeave}
+                  />
+                </div>
+              )}
 
+              {/* Primary Player Column (Artwork + Persistent PlayerDock) */}
               <div
-                className={`${
-                  mobileView === "queue" || mobileView === "lyrics" ? "block" : "hidden"
-                } lg:col-span-7 lg:block`}
+                className={
+                  activeMode === "artwork"
+                    ? "flex min-h-0 flex-1 flex-col justify-between lg:flex-initial lg:justify-center"
+                    : "contents lg:col-span-5 lg:flex lg:flex-col lg:justify-center"
+                }
               >
-                {/* Desktop Right-Column View Switcher (>= lg) */}
-                <div className="mb-3 hidden grid-cols-2 gap-1 rounded-full border border-white/15 bg-white/[0.07] p-1 text-xs backdrop-blur-md lg:grid">
-                  <button
-                    type="button"
-                    onClick={() => setDesktopRightView("queue")}
-                    className={`tabular-nums rounded-full py-1.5 font-semibold transition ${
-                      desktopRightView === "queue"
-                        ? "bg-white text-neutral-950"
-                        : "text-white/65 hover:text-white"
-                    }`}
-                  >
-                    {t("upNext")} ({upNextCount})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDesktopRightView("lyrics")}
-                    className={`rounded-full py-1.5 font-semibold transition ${
-                      desktopRightView === "lyrics"
-                        ? "bg-white text-neutral-950"
-                        : "text-white/65 hover:text-white"
-                    }`}
-                  >
-                    {t("lyricsTab")}
-                  </button>
+                <div
+                  className={
+                    activeMode === "artwork"
+                      ? "flex min-h-0 flex-1 flex-col justify-center py-2 lg:flex-initial"
+                      : "hidden lg:block"
+                  }
+                >
+                  <NowPlayingArtwork
+                    nowPlaying={snapshot.nowPlaying}
+                    onOpenQr={() => setQrOpen(true)}
+                    onLeave={handleLeave}
+                  />
                 </div>
 
-                <div
-                  className={`${mobileView === "queue" ? "block" : "hidden"} ${
-                    desktopRightView === "queue" ? "lg:block" : "lg:hidden"
-                  }`}
-                >
-                  <QueueDrawer
-                    queue={snapshot.queue}
-                    autoplayPreview={snapshot.autoplayPreview ?? []}
-                    members={snapshot.members}
+                <div className="order-last shrink-0 pt-2 lg:order-none lg:mt-4 lg:pt-0">
+                  <PlayerDock
+                    nowPlaying={snapshot.nowPlaying}
+                    activeDeviceName={snapshot.activeDeviceName}
                     permissions={snapshot.permissions}
                     role={session.role}
                     memberId={session.memberId}
-                    onApprove={handleApprove}
-                    onReject={handleReject}
-                    onRemove={handleRemove}
-                    onPlayNext={handlePlayNext}
-                    onMove={handleMove}
-                    onClearQueue={handleClearQueue}
-                    onReorder={handleReorder}
-                    onEnqueueAutoplay={handleEnqueue}
-                  />
-                </div>
-
-                <div
-                  className={`${mobileView === "lyrics" ? "block" : "hidden"} ${
-                    desktopRightView === "lyrics" ? "lg:block" : "lg:hidden"
-                  }`}
-                >
-                  <BraccatoLyricsPanel
-                    nowPlaying={snapshot.nowPlaying}
-                    lyrics={snapshot.lyrics ?? null}
-                    role={session.role}
-                    onSeek={
-                      isPrivileged
-                        ? (positionMs) => {
-                            void handlePlaybackAction("seek", { positionMs });
-                          }
-                        : undefined
-                    }
+                    activeMemberCount={activeMemberCount}
+                    activeMode={activeMode}
+                    upNextCount={upNextCount}
+                    onToggleMode={handleToggleMode}
+                    onOpenAirplay={() => setHostDrawerOpen(true)}
+                    onPlaybackAction={handlePlaybackAction}
+                    onVoteSkip={handleVoteSkip}
                   />
                 </div>
               </div>
+
+              {/* Borderless Lyrics / Queue (+ Inline Search) Stage */}
+              {activeMode !== "artwork" && (
+                <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:col-span-7 lg:h-full lg:py-2">
+                  {activeMode === "lyrics" ? (
+                    <BraccatoLyricsPanel
+                      nowPlaying={snapshot.nowPlaying}
+                      lyrics={snapshot.lyrics ?? null}
+                      role={session.role}
+                      onSeek={
+                        isPrivileged
+                          ? (positionMs) => {
+                              void handlePlaybackAction("seek", { positionMs });
+                            }
+                          : undefined
+                      }
+                    />
+                  ) : (
+                    <QueueDrawer
+                      queue={snapshot.queue}
+                      autoplayPreview={snapshot.autoplayPreview ?? []}
+                      members={snapshot.members}
+                      permissions={snapshot.permissions}
+                      role={session.role}
+                      memberId={session.memberId}
+                      nowPlayingUri={snapshot.nowPlaying.trackUri}
+                      isMuted={isMuted}
+                      onSearch={handleSearch}
+                      onEnqueue={handleEnqueue}
+                      onApprove={handleApprove}
+                      onReject={handleReject}
+                      onRemove={handleRemove}
+                      onPlayNext={handlePlayNext}
+                      onMove={handleMove}
+                      onClearQueue={handleClearQueue}
+                      onReorder={handleReorder}
+                    />
+                  )}
+                </div>
+              )}
             </main>
           ) : (
-            <div className="flex flex-1 flex-col items-center justify-center gap-4 text-sm text-white/60">
+            <div className="flex flex-1 flex-col items-center justify-center gap-4 text-sm text-white/65">
               <div className="flex items-center gap-2.5">
                 <Loader2 className="h-4 w-4 animate-spin" />
                 <span>{t("joiningButton")}</span>
@@ -1265,41 +1162,8 @@ export function App() {
             </div>
           )}
 
-          {/* Floating Search Command Pill */}
-          {snapshot && (
-            <div className="fixed bottom-5 left-1/2 z-30 w-[calc(100%-2rem)] max-w-md -translate-x-1/2">
-              <button
-                type="button"
-                disabled={Boolean(searchDisabledReason)}
-                onClick={() => setSearchOpen(true)}
-                className="flex w-full items-center gap-3 rounded-full border border-white/20 bg-neutral-900/80 px-5 py-3.5 text-left text-sm text-white/75 shadow-glass backdrop-blur-xl transition hover:border-white/35 hover:bg-neutral-900/90 hover:text-white disabled:cursor-not-allowed disabled:opacity-55"
-              >
-                {searchDisabledReason ? (
-                  <Lock className="h-4 w-4 shrink-0 text-amber-300/80" />
-                ) : (
-                  <Search className="h-4 w-4 shrink-0 text-white/60" />
-                )}
-                <span className="truncate">
-                  {searchDisabledReason || t("searchPlaceholder")}
-                </span>
-              </button>
-            </div>
-          )}
-
           {snapshot && (
             <>
-              <SearchSheet
-                open={searchOpen}
-                onClose={() => setSearchOpen(false)}
-                onSearch={handleSearch}
-                onEnqueue={handleEnqueue}
-                permissions={snapshot.permissions}
-                role={session.role}
-                queue={snapshot.queue}
-                nowPlayingUri={snapshot.nowPlaying.trackUri}
-                isMuted={isMuted}
-              />
-
               <HostControlDrawer
                 open={hostDrawerOpen}
                 onClose={() => setHostDrawerOpen(false)}

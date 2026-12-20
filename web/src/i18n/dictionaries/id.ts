@@ -151,4 +151,7 @@ export const id: Dictionary = {
   lyricsOffsetEarlier: "Majukan lirik",
   lyricsOffsetLater: "Mundurkan lirik",
   lyricsOffsetReset: "Reset penyesuaian waktu",
+  lyricsOffsetToggle: "Penyesuaian waktu lirik",
+  airplayHostSettings: "Speaker & Pengaturan Ruang",
+  airplayUnlockHost: "Speaker · Ketuk untuk buka kontrol host",
 };

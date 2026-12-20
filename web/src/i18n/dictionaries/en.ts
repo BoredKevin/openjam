@@ -149,6 +149,9 @@ export const en = {
   lyricsOffsetEarlier: "Shift lyrics earlier",
   lyricsOffsetLater: "Shift lyrics later",
   lyricsOffsetReset: "Reset timing offset",
+  lyricsOffsetToggle: "Lyrics timing offset",
+  airplayHostSettings: "Speaker & Room Settings",
+  airplayUnlockHost: "Speaker · Tap to unlock host controls",
 } as const;
 
 export type TranslationKey = keyof typeof en;
