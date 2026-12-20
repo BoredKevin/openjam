@@ -56,10 +56,6 @@ interface PlaybackScrubberProps {
   onInteract?: () => void;
 }
 
-/**
- * Isolated scrubber: updates range DOM value & --progress CSS var at 60fps via ref
- * without re-rendering React; only updates the elapsed/remaining labels at 1Hz.
- */
 const PlaybackScrubber = memo(function PlaybackScrubber({
   positionMs,
   durationMs,
@@ -224,10 +220,7 @@ export const PlayerDock = memo(function PlayerDock({
   const canAdjustVolume = isPrivileged || permissions.allowGuestVolume;
 
   return (
-    <div
-      className="w-full shrink-0"
-      onPointerDownCapture={onUserInteract}
-    >
+    <div className="w-full shrink-0" onPointerDownCapture={onUserInteract}>
       {/* Collapsible Upper Controls (auto-hides while reading lyrics in portrait, expands on tap) */}
       <AnimatePresence initial={false}>
         {!hideUpperControls && (
@@ -239,7 +232,7 @@ export const PlayerDock = memo(function PlayerDock({
             transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
             className="overflow-hidden"
           >
-            <div className={compact ? "pb-2" : "pb-4"}>
+            <div className={compact ? "pb-2" : "pb-3.5"}>
               {/* Apple Music Scrubber (grayed out for guests) */}
               <PlaybackScrubber
                 positionMs={nowPlaying.positionMs}
@@ -251,7 +244,7 @@ export const PlayerDock = memo(function PlayerDock({
                 onInteract={onUserInteract}
               />
 
-              {/* Fixed-height Transport / Vote Skip Slot — identical height for host & guest so bottom controls never shift */}
+              {/* Fixed-height Transport / Vote Skip Slot */}
               <div
                 className={`flex items-center justify-center ${
                   compact ? "mt-2 h-11" : "mt-3.5 h-14"
@@ -334,7 +327,6 @@ export const PlayerDock = memo(function PlayerDock({
                     </span>
                   </button>
                 ) : (
-                  /* Fixed-height muted placeholder so layout never shifts when guest skip is disabled */
                   <button
                     type="button"
                     disabled
@@ -348,39 +340,51 @@ export const PlayerDock = memo(function PlayerDock({
                 )}
               </div>
 
-              {/* Apple Music Volume Bar */}
-              {canAdjustVolume && (
-                <div className={`flex w-full items-center gap-3 ${compact ? "mt-2" : "mt-3.5"}`}>
-                  <Volume1 className="h-4 w-4 shrink-0 text-white/60" />
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    value={volume}
-                    style={{ "--progress": `${volume}%` } as React.CSSProperties}
-                    onPointerDown={onUserInteract}
-                    onChange={(e) => {
-                      volumeDraggingRef.current = true;
-                      onUserInteract?.();
-                      setVolume(Number(e.target.value));
-                    }}
-                    onPointerUp={(e) => commitVolume(Number(e.currentTarget.value))}
-                    onKeyUp={(e) => commitVolume(Number(e.currentTarget.value))}
-                    aria-label="Volume"
-                    className="apple-slider w-full"
-                  />
-                  <Volume2 className="h-4 w-4 shrink-0 text-white/60" />
-                </div>
-              )}
+              {/* Apple Music Volume Bar — always visible, grayed out when user lacks permission */}
+              <div className={`flex w-full items-center gap-3 ${compact ? "mt-2" : "mt-3.5"}`}>
+                <Volume1
+                  className={`h-4 w-4 shrink-0 ${
+                    canAdjustVolume ? "text-white/65" : "text-white/30"
+                  }`}
+                />
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={volume}
+                  disabled={!canAdjustVolume}
+                  style={{ "--progress": `${volume}%` } as React.CSSProperties}
+                  onPointerDown={onUserInteract}
+                  onChange={(e) => {
+                    if (!canAdjustVolume) return;
+                    volumeDraggingRef.current = true;
+                    onUserInteract?.();
+                    setVolume(Number(e.target.value));
+                  }}
+                  onPointerUp={(e) => {
+                    if (!canAdjustVolume) return;
+                    commitVolume(Number(e.currentTarget.value));
+                  }}
+                  onKeyUp={(e) => {
+                    if (!canAdjustVolume) return;
+                    commitVolume(Number(e.currentTarget.value));
+                  }}
+                  aria-label="Volume"
+                  className="apple-slider w-full"
+                />
+                <Volume2
+                  className={`h-4 w-4 shrink-0 ${
+                    canAdjustVolume ? "text-white/65" : "text-white/30"
+                  }`}
+                />
+              </div>
             </div>
           </motion.div>
         )}
       </AnimatePresence>
 
-      {/* Stationary Bottom 3-Icon Action Bar (never changes vertical position) */}
-      <div
-        className={`grid grid-cols-3 items-center ${compact ? "h-11" : "h-14"}`}
-      >
+      {/* Stationary Bottom 3-Icon Action Bar (never changes vertical position or clips speaker label) */}
+      <div className={`grid grid-cols-3 items-center ${compact ? "min-h-[3rem]" : "min-h-[3.75rem]"}`}>
         {/* Left: Lyrics Toggle */}
         <div className="flex justify-center">
           <button
@@ -401,20 +405,18 @@ export const PlayerDock = memo(function PlayerDock({
           </button>
         </div>
 
-        {/* Center: AirPlay + Current Speaker (Opens Host PIN / Speaker & Room Settings) */}
+        {/* Center: AirPlay + Current Speaker */}
         <div className="flex justify-center">
           <button
             type="button"
             onClick={onOpenAirplay}
             aria-label={isPrivileged ? t("airplayHostSettings") : t("airplayUnlockHost")}
             title={isPrivileged ? t("airplayHostSettings") : t("airplayUnlockHost")}
-            className="group flex max-w-[180px] flex-col items-center justify-center gap-0.5 rounded-2xl px-3 py-1.5 text-center transition hover:bg-white/10 active:scale-95"
+            className="group flex max-w-[180px] flex-col items-center justify-center gap-0.5 rounded-2xl px-3 py-1 text-center transition hover:bg-white/10 active:scale-95"
           >
             <Airplay
               className={`${compact ? "h-5 w-5" : "h-6 w-6"} transition ${
-                isPrivileged
-                  ? "text-white"
-                  : "text-white/80 group-hover:text-white"
+                isPrivileged ? "text-white" : "text-white/80 group-hover:text-white"
               }`}
             />
             <span

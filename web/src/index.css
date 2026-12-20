@@ -32,6 +32,63 @@
   background: rgba(255, 255, 255, 0.28);
 }
 
+/* Lyrics scrollbar: hidden at rest, only visible while actively scrolling */
+.lyrics-scroll-auto {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+.lyrics-scroll-auto::-webkit-scrollbar {
+  width: 4px;
+}
+.lyrics-scroll-auto::-webkit-scrollbar-track {
+  background: transparent;
+}
+.lyrics-scroll-auto::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 9999px;
+  transition: background-color 0.25s ease;
+}
+.lyrics-scroll-auto.is-scrolling {
+  scrollbar-color: rgba(255, 255, 255, 0.30) transparent;
+}
+.lyrics-scroll-auto.is-scrolling::-webkit-scrollbar-thumb {
+  background-color: rgba(255, 255, 255, 0.30);
+}
+
+/* Apple Music-style marquee scroll for overflowing track titles & artists */
+.apple-marquee-mask {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0%,
+    #000 5%,
+    #000 92%,
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent 0%,
+    #000 5%,
+    #000 92%,
+    transparent 100%
+  );
+}
+
+@keyframes apple-marquee-scroll {
+  0%,
+  16% {
+    transform: translateX(0%);
+  }
+  88%,
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+.apple-marquee-track {
+  animation: apple-marquee-scroll var(--marquee-duration, 12s) linear infinite;
+  will-change: transform;
+}
+
 /* Custom translucent range slider with active fill driven by --progress */
 input[type="range"].glass-slider {
   -webkit-appearance: none;
@@ -121,10 +178,10 @@ input[type="range"].apple-slider::-webkit-slider-runnable-track {
 input[type="range"].apple-slider:disabled::-webkit-slider-runnable-track {
   background: linear-gradient(
     to right,
-    rgba(255, 255, 255, 0.42) 0%,
-    rgba(255, 255, 255, 0.42) var(--progress, 0%),
-    rgba(255, 255, 255, 0.14) var(--progress, 0%),
-    rgba(255, 255, 255, 0.14) 100%
+    rgba(255, 255, 255, 0.38) 0%,
+    rgba(255, 255, 255, 0.38) var(--progress, 0%),
+    rgba(255, 255, 255, 0.13) var(--progress, 0%),
+    rgba(255, 255, 255, 0.13) 100%
   );
 }
 
@@ -169,11 +226,11 @@ input[type="range"].apple-slider::-moz-range-progress {
 }
 
 input[type="range"].apple-slider:disabled::-moz-range-track {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.13);
 }
 
 input[type="range"].apple-slider:disabled::-moz-range-progress {
-  background: rgba(255, 255, 255, 0.42);
+  background: rgba(255, 255, 255, 0.38);
 }
 
 input[type="range"].apple-slider::-moz-range-thumb {

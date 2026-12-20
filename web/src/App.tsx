@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Loader2, Users, WifiOff } from "lucide-react";
+import { Loader2, LogOut, QrCode, Users, WifiOff } from "lucide-react";
 import { AmbientBackdrop } from "./components/glass/AmbientBackdrop";
 import { GlassButton } from "./components/glass/GlassCard";
 import { NumericCodePad } from "./components/join/NumericCodePad";
 import { BraccatoLyricsPanel } from "./components/room/BraccatoLyricsPanel";
 import { HostControlDrawer } from "./components/room/HostControlDrawer";
-import { MiniPlayerHeader, NowPlayingArtwork } from "./components/room/NowPlayingHero";
+import { MiniPlayerHeader, NowPlayingArtwork, type LyricsOffsetProps } from "./components/room/NowPlayingHero";
 import { PlayerDock, type PlayerViewMode } from "./components/room/PlayerDock";
 import { QrShareModal } from "./components/room/QrShareModal";
 import { QueueDrawer } from "./components/room/QueueDrawer";
@@ -61,6 +61,31 @@ function normalizeQueueSegments(items: QueueItem[]): QueueItem[] {
   const queued = items.filter((i) => i.status === "queued");
   const pending = items.filter((i) => i.status === "pending_approval");
   return [...locked, ...queued, ...pending];
+}
+
+const LYRICS_OFFSET_STORAGE_KEY = "openjam_lyrics_offset_ms";
+const LYRICS_OFFSET_MIN_MS = -5000;
+const LYRICS_OFFSET_MAX_MS = 5000;
+const LYRICS_OFFSET_STEP_MS = 100;
+
+function loadSavedLyricsOffsetMs(): number {
+  try {
+    const raw = localStorage.getItem(LYRICS_OFFSET_STORAGE_KEY);
+    if (!raw) return 0;
+    const num = Number(raw);
+    if (!Number.isFinite(num)) return 0;
+    return Math.max(LYRICS_OFFSET_MIN_MS, Math.min(LYRICS_OFFSET_MAX_MS, Math.round(num)));
+  } catch {
+    return 0;
+  }
+}
+
+function saveLyricsOffsetMs(ms: number): void {
+  try {
+    localStorage.setItem(LYRICS_OFFSET_STORAGE_KEY, String(ms));
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 function useMediaQuery(query: string): boolean {
@@ -1011,7 +1036,43 @@ export function App() {
       : "lyrics"
     : activeMode;
 
-  // Auto-hide upper controls (scrubber + playback/Vote Skip) after 3.5s while reading lyrics on portrait mobile
+  // Per-device lyrics timing offset (rendered next to the track title when Lyrics is visible)
+  const [lyricsOffsetMs, setLyricsOffsetMs] = useState<number>(loadSavedLyricsOffsetMs);
+  const adjustLyricsOffset = useCallback((deltaMs: number) => {
+    setLyricsOffsetMs((prev) => {
+      const next = Math.max(
+        LYRICS_OFFSET_MIN_MS,
+        Math.min(LYRICS_OFFSET_MAX_MS, prev + deltaMs)
+      );
+      saveLyricsOffsetMs(next);
+      return next;
+    });
+  }, []);
+  const resetLyricsOffset = useCallback(() => {
+    setLyricsOffsetMs(0);
+    saveLyricsOffsetMs(0);
+  }, []);
+
+  const hasSyncedLyricsReady = Boolean(
+    snapshot?.lyrics &&
+      snapshot.lyrics.status === "ready" &&
+      snapshot.lyrics.data &&
+      snapshot.lyrics.format !== "plain" &&
+      snapshot.lyrics.syncType !== "none"
+  );
+
+  const lyricsOffsetControl: LyricsOffsetProps | null = hasSyncedLyricsReady
+    ? {
+        offsetMs: lyricsOffsetMs,
+        minMs: LYRICS_OFFSET_MIN_MS,
+        maxMs: LYRICS_OFFSET_MAX_MS,
+        stepMs: LYRICS_OFFSET_STEP_MS,
+        onAdjust: adjustLyricsOffset,
+        onReset: resetLyricsOffset,
+      }
+    : null;
+
+  // Auto-hide upper controls (scrubber + playback/Vote Skip + volume) after 3.5s while reading lyrics on portrait mobile
   const [lyricsControlsVisible, setLyricsControlsVisible] = useState(true);
   const lyricsHideTimerRef = useRef<number | null>(null);
 
@@ -1092,7 +1153,7 @@ export function App() {
               : "px-5 pb-[max(1.1rem,env(safe-area-inset-bottom))] pt-[max(0.85rem,env(safe-area-inset-top))] sm:px-8"
           }`}
         >
-          {/* Minimal Top Status Strip */}
+          {/* Top Room Bar: Room Name + Status + Listeners on Left; Language, QR Code, Exit on Right */}
           <header
             className={`mx-auto flex w-full max-w-6xl shrink-0 items-center justify-between gap-3 ${
               isCompactHeight ? "pb-1.5" : "pb-2.5"
@@ -1124,16 +1185,40 @@ export function App() {
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => setLocale(locale === "en" ? "id" : "en")}
-              aria-label="Toggle language"
-              className={`shrink-0 rounded-full bg-white/[0.15] font-semibold uppercase tracking-wide text-white/90 backdrop-blur-md transition hover:bg-white/[0.25] hover:text-white ${
-                isCompactHeight ? "px-2.5 py-0.5 text-[11px]" : "px-3 py-1 text-xs"
-              }`}
-            >
-              {locale}
-            </button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setLocale(locale === "en" ? "id" : "en")}
+                aria-label="Toggle language"
+                className={`flex shrink-0 items-center justify-center rounded-full bg-white/[0.15] font-semibold uppercase tracking-wide text-white/90 backdrop-blur-md transition hover:bg-white/[0.25] hover:text-white active:scale-95 ${
+                  isCompactHeight ? "h-7 px-2.5 text-[11px]" : "h-8 px-3 text-xs"
+                }`}
+              >
+                {locale}
+              </button>
+              <button
+                type="button"
+                onClick={() => setQrOpen(true)}
+                aria-label={t("shareRoom")}
+                title={t("shareRoom")}
+                className={`flex shrink-0 items-center justify-center rounded-full bg-white/[0.15] text-white/90 backdrop-blur-md transition hover:bg-white/[0.25] hover:text-white active:scale-95 ${
+                  isCompactHeight ? "h-7 w-7" : "h-8 w-8"
+                }`}
+              >
+                <QrCode className={isCompactHeight ? "h-3.5 w-3.5" : "h-4 w-4"} />
+              </button>
+              <button
+                type="button"
+                onClick={handleLeave}
+                aria-label={t("leaveRoom")}
+                title={t("leaveRoom")}
+                className={`flex shrink-0 items-center justify-center rounded-full bg-white/[0.15] text-white/90 backdrop-blur-md transition hover:bg-red-500/35 hover:text-white active:scale-95 ${
+                  isCompactHeight ? "h-7 w-7" : "h-8 w-8"
+                }`}
+              >
+                <LogOut className={isCompactHeight ? "h-3.5 w-3.5" : "h-4 w-4"} />
+              </button>
+            </div>
           </header>
 
           {/* Reconnecting / Offline Pill */}
@@ -1166,8 +1251,9 @@ export function App() {
                   <NowPlayingArtwork
                     nowPlaying={snapshot.nowPlaying}
                     compact={isCompactHeight}
-                    onOpenQr={() => setQrOpen(true)}
-                    onLeave={handleLeave}
+                    lyricsOffset={
+                      effectiveDockMode === "lyrics" ? lyricsOffsetControl : null
+                    }
                   />
                   <div className={isCompactHeight ? "mt-2.5" : "mt-4"}>
                     <PlayerDock
@@ -1232,6 +1318,7 @@ export function App() {
                           nowPlaying={snapshot.nowPlaying}
                           lyrics={snapshot.lyrics ?? null}
                           role={session.role}
+                          offsetMs={lyricsOffsetMs}
                           onSeek={
                             isPrivileged
                               ? (positionMs) => {
@@ -1259,11 +1346,7 @@ export function App() {
                         transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
                         className="flex min-h-0 flex-1 flex-col justify-center pb-3"
                       >
-                        <NowPlayingArtwork
-                          nowPlaying={snapshot.nowPlaying}
-                          onOpenQr={() => setQrOpen(true)}
-                          onLeave={handleLeave}
-                        />
+                        <NowPlayingArtwork nowPlaying={snapshot.nowPlaying} />
                       </motion.div>
                     ) : activeMode === "lyrics" ? (
                       <motion.div
@@ -1277,13 +1360,13 @@ export function App() {
                         <MiniPlayerHeader
                           nowPlaying={snapshot.nowPlaying}
                           onReturnToArtwork={() => setActiveMode("artwork")}
-                          onOpenQr={() => setQrOpen(true)}
-                          onLeave={handleLeave}
+                          lyricsOffset={lyricsOffsetControl}
                         />
                         <BraccatoLyricsPanel
                           nowPlaying={snapshot.nowPlaying}
                           lyrics={snapshot.lyrics ?? null}
                           role={session.role}
+                          offsetMs={lyricsOffsetMs}
                           onTapLyrics={revealLyricsControls}
                           onSeek={
                             isPrivileged
@@ -1306,8 +1389,6 @@ export function App() {
                         <MiniPlayerHeader
                           nowPlaying={snapshot.nowPlaying}
                           onReturnToArtwork={() => setActiveMode("artwork")}
-                          onOpenQr={() => setQrOpen(true)}
-                          onLeave={handleLeave}
                         />
                         <QueueDrawer
                           queue={snapshot.queue}

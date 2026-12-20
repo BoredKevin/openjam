@@ -1,55 +1,23 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
 import { detectParser, type Lyric } from "@braccato/parsers";
 import "@braccato/core/element";
 import "@braccato/core/styles/variables.css";
 import "@braccato/core/styles/lyrics.css";
 import "@braccato/core/styles/instrumental.css";
-import {
-  Clock,
-  ExternalLink,
-  Focus,
-  Loader2,
-  Minus,
-  Music2,
-  Plus,
-  RotateCcw,
-} from "lucide-react";
+import { ExternalLink, Focus, Loader2, Music2 } from "lucide-react";
 import { useT } from "../../i18n";
 import { coalesceSyllablesToWords } from "../../lib/lyricsCoalesce";
 import type { BraccatoLyricsElement } from "../../types/braccato";
 import type { LyricsState, NowPlaying, Role } from "../../types/openjam";
 
-const OFFSET_STORAGE_KEY = "openjam_lyrics_offset_ms";
-const OFFSET_MIN_MS = -5000;
-const OFFSET_MAX_MS = 5000;
-const OFFSET_STEP_MS = 100;
-
 interface BraccatoLyricsPanelProps {
   nowPlaying: NowPlaying;
   lyrics: LyricsState | null;
   role: Role;
+  offsetMs: number;
   onSeek?: (positionMs: number) => void;
   onTapLyrics?: () => void;
-}
-
-function loadSavedOffsetMs(): number {
-  try {
-    const raw = localStorage.getItem(OFFSET_STORAGE_KEY);
-    if (!raw) return 0;
-    const num = Number(raw);
-    if (!Number.isFinite(num)) return 0;
-    return Math.max(OFFSET_MIN_MS, Math.min(OFFSET_MAX_MS, Math.round(num)));
-  } catch {
-    return 0;
-  }
-}
-
-function saveOffsetMs(ms: number): void {
-  try {
-    localStorage.setItem(OFFSET_STORAGE_KEY, String(ms));
-  } catch {
-    // ignore storage quota errors
-  }
 }
 
 const BRACCATO_THEME = `
@@ -138,16 +106,18 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
   nowPlaying,
   lyrics,
   role,
+  offsetMs,
   onSeek,
   onTapLyrics,
 }: BraccatoLyricsPanelProps) {
   const { t } = useT();
   const isPrivileged = role === "host" || role === "cohost";
-  const [offsetMs, setOffsetMs] = useState<number>(loadSavedOffsetMs);
-  const [offsetOpen, setOffsetOpen] = useState<boolean>(false);
   const [autoscrollPaused, setAutoscrollPaused] = useState<boolean>(false);
+  const [isScrolling, setIsScrolling] = useState<boolean>(false);
 
   const lyricsElementRef = useRef<BraccatoLyricsElement | null>(null);
+  const plainScrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollIdleTimerRef = useRef<number | null>(null);
   const nowPlayingRef = useRef(nowPlaying);
   const offsetMsRef = useRef(offsetMs);
   const onSeekRef = useRef(onSeek);
@@ -159,18 +129,23 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
   onSeekRef.current = onSeek;
   isPrivilegedRef.current = isPrivileged;
 
-  const adjustOffset = (deltaMs: number) => {
-    setOffsetMs((prev) => {
-      const next = Math.max(OFFSET_MIN_MS, Math.min(OFFSET_MAX_MS, prev + deltaMs));
-      saveOffsetMs(next);
-      return next;
-    });
+  const markScrolling = () => {
+    setIsScrolling(true);
+    if (scrollIdleTimerRef.current !== null) {
+      window.clearTimeout(scrollIdleTimerRef.current);
+    }
+    scrollIdleTimerRef.current = window.setTimeout(() => {
+      setIsScrolling(false);
+    }, 900);
   };
 
-  const resetOffset = () => {
-    setOffsetMs(0);
-    saveOffsetMs(0);
-  };
+  useEffect(() => {
+    return () => {
+      if (scrollIdleTimerRef.current !== null) {
+        window.clearTimeout(scrollIdleTimerRef.current);
+      }
+    };
+  }, []);
 
   const parsedLyrics = useMemo<Lyric[] | null>(() => {
     if (!lyrics || lyrics.status !== "ready" || !lyrics.data) return null;
@@ -341,6 +316,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
     const markUserScrolled = () => {
       el.renderer?.noteUserScroll();
       setAutoscrollPaused(true);
+      markScrolling();
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -359,11 +335,13 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
     el.addEventListener("braccato:line-click", handleLineClick);
     el.addEventListener("wheel", markUserScrolled, { passive: true });
     el.addEventListener("touchmove", markUserScrolled, { passive: true });
+    el.addEventListener("scroll", markScrolling, { passive: true });
     el.addEventListener("keydown", handleKeyDown);
     return () => {
       el.removeEventListener("braccato:line-click", handleLineClick);
       el.removeEventListener("wheel", markUserScrolled);
       el.removeEventListener("touchmove", markUserScrolled);
+      el.removeEventListener("scroll", markScrolling);
       el.removeEventListener("keydown", handleKeyDown);
     };
   }, [hasSyncedLyrics]);
@@ -383,141 +361,52 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
     el.currentTime = computeTimeSec();
   };
 
-  const offsetSecondsLabel = `${offsetMs >= 0 ? "+" : ""}${(offsetMs / 1000).toFixed(1)}s`;
-  const isUnisonSource = lyrics?.sourceLabel === "Unison";
-
-  const renderOffsetControl = () => (
-    <div
-      className="flex shrink-0 items-center"
-      onClick={(e) => e.stopPropagation()}
-    >
-      {offsetOpen ? (
-        <div
-          className="flex items-center gap-0.5 rounded-full bg-white/[0.16] px-1.5 py-0.5 text-xs text-white/95 backdrop-blur-md"
-          title={t("lyricsOffsetHint")}
-        >
-          <button
-            type="button"
-            onClick={() => adjustOffset(-OFFSET_STEP_MS)}
-            disabled={offsetMs <= OFFSET_MIN_MS}
-            className="flex h-6 w-6 items-center justify-center rounded-full transition hover:bg-white/15 disabled:opacity-35"
-            aria-label={t("lyricsOffsetEarlier")}
-          >
-            <Minus className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={resetOffset}
-            className="tabular-nums flex items-center gap-1 rounded-full px-1.5 py-0.5 font-semibold text-white transition hover:bg-white/10"
-            title={t("lyricsOffsetReset")}
-          >
-            <span>{offsetSecondsLabel}</span>
-            {offsetMs !== 0 && <RotateCcw className="h-3 w-3 text-white/75" />}
-          </button>
-          <button
-            type="button"
-            onClick={() => adjustOffset(OFFSET_STEP_MS)}
-            disabled={offsetMs >= OFFSET_MAX_MS}
-            className="flex h-6 w-6 items-center justify-center rounded-full transition hover:bg-white/15 disabled:opacity-35"
-            aria-label={t("lyricsOffsetLater")}
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setOffsetOpen(false)}
-            className="flex h-6 w-6 items-center justify-center rounded-full text-white/65 transition hover:bg-white/15 hover:text-white"
-            aria-label={t("close")}
-          >
-            <Clock className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      ) : (
-        <button
-          type="button"
-          onClick={() => setOffsetOpen(true)}
-          aria-label={t("lyricsOffsetToggle")}
-          title={t("lyricsOffsetHint")}
-          className={`flex h-7 items-center justify-center gap-1 rounded-full bg-white/[0.14] text-xs font-semibold text-white/85 backdrop-blur-md transition hover:bg-white/[0.24] hover:text-white active:scale-95 ${
-            offsetMs !== 0 ? "px-2.5 tabular-nums" : "w-7"
-          }`}
-        >
-          <Clock className="h-3.5 w-3.5 shrink-0" />
-          {offsetMs !== 0 && <span>{offsetSecondsLabel}</span>}
-        </button>
-      )}
-    </div>
-  );
-
-  const renderAttribution = (withOffsetControl: boolean) => {
-    if (!lyrics?.sourceLabel && !withOffsetControl) return null;
+  /**
+   * Uniform attribution format across all providers:
+   *   Lyrics from [Provider](link)  (plus " · submitted by [curator](link)" for Unison)
+   */
+  const renderAttribution = () => {
+    if (!lyrics?.sourceLabel) return null;
     return (
-      <div className="flex shrink-0 items-center justify-between gap-2 px-1 pt-2 text-xs text-white/65">
-        <div
-          className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5"
-          onClick={(e) => e.stopPropagation()}
-        >
-          {lyrics?.sourceLabel &&
-            (isUnisonSource ? (
-              <>
-                {lyrics.sourceUrl ? (
-                  <a
-                    href={lyrics.sourceUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 font-semibold text-white/85 underline decoration-white/30 underline-offset-2 transition hover:text-white"
-                  >
-                    <span>
-                      {t("lyricsFrom")} {lyrics.sourceLabel}
-                    </span>
-                    <ExternalLink className="h-3 w-3" />
-                  </a>
-                ) : (
-                  <span className="font-semibold text-white/85">
-                    {t("lyricsFrom")} {lyrics.sourceLabel}
-                  </span>
-                )}
-                {lyrics.submitterName && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>{t("lyricsSubmittedBy")}</span>
-                    {lyrics.submitterUrl ? (
-                      <a
-                        href={lyrics.submitterUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 font-semibold text-white/85 underline decoration-white/30 underline-offset-2 transition hover:text-white"
-                      >
-                        <span>{lyrics.submitterName}</span>
-                        <ExternalLink className="h-3 w-3" />
-                      </a>
-                    ) : (
-                      <span className="font-semibold text-white/85">{lyrics.submitterName}</span>
-                    )}
-                  </>
-                )}
-              </>
-            ) : (
-              <>
-                <span>{t("lyricsProvidedBy")}</span>
-                {lyrics.sourceUrl ? (
-                  <a
-                    href={lyrics.sourceUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 font-semibold text-white/85 underline decoration-white/30 underline-offset-2 transition hover:text-white"
-                  >
-                    <span>{lyrics.sourceLabel}</span>
-                    <ExternalLink className="h-3 w-3" />
-                  </a>
-                ) : (
-                  <span className="font-semibold text-white/85">{lyrics.sourceLabel}</span>
-                )}
-              </>
-            ))}
+      <div
+        className="flex shrink-0 items-center justify-between gap-2 px-1 pt-2 text-xs text-white/65"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+          <span>{t("lyricsFrom")}</span>
+          {lyrics.sourceUrl ? (
+            <a
+              href={lyrics.sourceUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 font-semibold text-white/85 underline decoration-white/30 underline-offset-2 transition hover:text-white"
+            >
+              <span>{lyrics.sourceLabel}</span>
+              <ExternalLink className="h-3 w-3" />
+            </a>
+          ) : (
+            <span className="font-semibold text-white/85">{lyrics.sourceLabel}</span>
+          )}
+          {lyrics.submitterName && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>{t("lyricsSubmittedBy")}</span>
+              {lyrics.submitterUrl ? (
+                <a
+                  href={lyrics.submitterUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold text-white/85 underline decoration-white/30 underline-offset-2 transition hover:text-white"
+                >
+                  <span>{lyrics.submitterName}</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              ) : (
+                <span className="font-semibold text-white/85">{lyrics.submitterName}</span>
+              )}
+            </>
+          )}
         </div>
-
-        {withOffsetControl && renderOffsetControl()}
       </div>
     );
   };
@@ -544,9 +433,9 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
             <div className="relative min-h-0 flex-1">
               <braccato-lyrics
                 ref={lyricsElementRef}
-                className={`block h-full w-full select-none overflow-y-auto ${
-                  isPrivileged ? "cursor-pointer" : "cursor-default"
-                }`}
+                className={`lyrics-scroll-auto block h-full w-full select-none overflow-y-auto ${
+                  isScrolling ? "is-scrolling" : ""
+                } ${isPrivileged ? "cursor-pointer" : "cursor-default"}`}
                 style={{
                   display: "block",
                   height: "100%",
@@ -554,27 +443,40 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
                 }}
               />
 
-              {/* Icon-only resume autoscroll button (only shown when user scrolls away) */}
-              {autoscrollPaused && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleResumeAutoscroll();
-                  }}
-                  aria-label={t("lyricsResumeAutoscroll")}
-                  title={t("lyricsResumeAutoscroll")}
-                  className="absolute bottom-2.5 right-2 z-10 flex h-10 w-10 items-center justify-center rounded-full bg-white/[0.20] text-white shadow-lg backdrop-blur-md transition hover:scale-105 hover:bg-white/[0.30] active:scale-95"
-                >
-                  <Focus className="h-5 w-5" />
-                </button>
-              )}
+              {/* Icon-only resume autoscroll button pinned at top center */}
+              <AnimatePresence>
+                {autoscrollPaused && (
+                  <motion.button
+                    key="resume-autoscroll"
+                    type="button"
+                    initial={{ opacity: 0, y: -8, scale: 0.9 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: -8, scale: 0.9 }}
+                    transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleResumeAutoscroll();
+                    }}
+                    aria-label={t("lyricsResumeAutoscroll")}
+                    title={t("lyricsResumeAutoscroll")}
+                    className="absolute left-1/2 top-2.5 z-20 flex h-10 w-10 -translate-x-1/2 items-center justify-center rounded-full bg-white/[0.22] text-white shadow-lg backdrop-blur-md transition hover:scale-105 hover:bg-white/[0.32] active:scale-95"
+                  >
+                    <Focus className="h-5 w-5" />
+                  </motion.button>
+                )}
+              </AnimatePresence>
             </div>
 
-            {renderAttribution(true)}
+            {renderAttribution()}
           </div>
         ) : hasPlainLyrics ? (
-          <div className="apple-scroll-fade h-full overflow-y-auto px-1 py-3">
+          <div
+            ref={plainScrollRef}
+            onScroll={markScrolling}
+            className={`apple-scroll-fade lyrics-scroll-auto h-full overflow-y-auto px-1 py-3 ${
+              isScrolling ? "is-scrolling" : ""
+            }`}
+          >
             <p className="mb-3 text-xs font-medium uppercase tracking-wider text-white/55">
               {t("lyricsUnsyncedNotice")}
             </p>
@@ -587,7 +489,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
                 )
               )}
             </div>
-            <div className="mt-5">{renderAttribution(false)}</div>
+            <div className="mt-5">{renderAttribution()}</div>
           </div>
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-2.5 px-6 text-center text-white/65">
