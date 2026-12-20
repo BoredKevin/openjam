@@ -3,11 +3,14 @@ import { memo, useEffect, useState } from "react";
 interface AmbientBackdropProps {
   albumArtUrl: string | null;
   seed?: string | null;
+  /** When false (start/join screen), renders a clean solid dark background with no gradient. */
+  active?: boolean;
   /** When true (rotated landscape / desktop split), blends a soft-edged album art gradient on the left side. */
   landscapeArtBleed?: boolean;
 }
 
 interface Palette {
+  id: string;
   base: string;
   c1: string;
   c2: string;
@@ -15,6 +18,7 @@ interface Palette {
 }
 
 const DEFAULT_PALETTE: Palette = {
+  id: "default",
   base: "#121826",
   c1: "rgba(59, 130, 246, 0.72)",
   c2: "rgba(139, 92, 246, 0.58)",
@@ -23,30 +27,35 @@ const DEFAULT_PALETTE: Palette = {
 
 const CURATED_PALETTES: Palette[] = [
   {
+    id: "curated-0",
     base: "#14182a",
     c1: "rgba(59, 130, 246, 0.72)",
     c2: "rgba(147, 51, 234, 0.58)",
     c3: "rgba(219, 39, 119, 0.48)",
   },
   {
+    id: "curated-1",
     base: "#0e1f22",
     c1: "rgba(16, 185, 129, 0.68)",
     c2: "rgba(14, 165, 233, 0.58)",
     c3: "rgba(99, 102, 241, 0.48)",
   },
   {
+    id: "curated-2",
     base: "#241114",
     c1: "rgba(234, 88, 12, 0.72)",
     c2: "rgba(185, 28, 28, 0.64)",
     c3: "rgba(126, 34, 206, 0.46)",
   },
   {
+    id: "curated-3",
     base: "#221024",
     c1: "rgba(219, 39, 119, 0.70)",
     c2: "rgba(79, 70, 229, 0.60)",
     c3: "rgba(20, 184, 166, 0.44)",
   },
   {
+    id: "curated-4",
     base: "#241b0b",
     c1: "rgba(202, 138, 4, 0.70)",
     c2: "rgba(180, 83, 9, 0.62)",
@@ -104,7 +113,6 @@ function sampleImagePalette(url: string): Promise<Palette | null> {
             const min = Math.min(r, g, b);
             const sat = max === 0 ? 0 : (max - min) / max;
             const lum = (r * 0.299 + g * 0.587 + b * 0.114) / 255;
-            // Prefer vivid, mid-luminance colors over pure black or pure white
             const lumWeight = 1 - Math.abs(lum - 0.48) * 1.4;
             const score = sat * 2.2 + Math.max(0.1, lumWeight);
             candidates.push({ r, g, b, score });
@@ -144,6 +152,7 @@ function sampleImagePalette(url: string): Promise<Palette | null> {
         const baseB = Math.max(18, Math.round(primary[2] * 0.26));
 
         resolve({
+          id: url,
           base: `rgb(${baseR}, ${baseG}, ${baseB})`,
           c1: `rgba(${primary[0]}, ${primary[1]}, ${primary[2]}, 0.76)`,
           c2: `rgba(${secondary[0]}, ${secondary[1]}, ${secondary[2]}, 0.62)`,
@@ -158,91 +167,167 @@ function sampleImagePalette(url: string): Promise<Palette | null> {
   });
 }
 
+function buildMeshGradient(p: Palette): string {
+  return [
+    `radial-gradient(85% 70% at 14% 12%, ${p.c1} 0%, transparent 72%)`,
+    `radial-gradient(80% 70% at 88% 34%, ${p.c2} 0%, transparent 74%)`,
+    `radial-gradient(85% 65% at 50% 96%, ${p.c3} 0%, transparent 76%)`,
+  ].join(", ");
+}
+
 export const AmbientBackdrop = memo(function AmbientBackdrop({
   albumArtUrl,
   seed,
+  active = true,
   landscapeArtBleed = false,
 }: AmbientBackdropProps) {
-  const [palette, setPalette] = useState<Palette>(DEFAULT_PALETTE);
-  const [artLoaded, setArtLoaded] = useState(false);
+  // Double-buffered palette layers so radial-gradient crossfades smoothly via opacity
+  const [paletteSlots, setPaletteSlots] = useState<[Palette, Palette]>([
+    DEFAULT_PALETTE,
+    DEFAULT_PALETTE,
+  ]);
+  const [activeSlot, setActiveSlot] = useState<0 | 1>(0);
+
+  // Double-buffered album art wash so track switches dissolve smoothly with zero flash
+  const [shownArtUrl, setShownArtUrl] = useState<string | null>(albumArtUrl);
+  const [prevArtUrl, setPrevArtUrl] = useState<string | null>(null);
+  const [incomingLoaded, setIncomingLoaded] = useState(true);
 
   useEffect(() => {
-    setArtLoaded(false);
+    if (!active) return;
     let cancelled = false;
+
+    const applyNextPalette = (next: Palette) => {
+      setPaletteSlots((slots) => {
+        const current = slots[activeSlot];
+        if (
+          current.base === next.base &&
+          current.c1 === next.c1 &&
+          current.c2 === next.c2 &&
+          current.c3 === next.c3
+        ) {
+          return slots;
+        }
+        const nextSlot: 0 | 1 = activeSlot === 0 ? 1 : 0;
+        const updated: [Palette, Palette] =
+          nextSlot === 0 ? [next, slots[1]] : [slots[0], next];
+        setActiveSlot(nextSlot);
+        return updated;
+      });
+    };
+
     if (!albumArtUrl) {
-      setPalette(seed ? hashPalette(seed) : DEFAULT_PALETTE);
+      applyNextPalette(seed ? hashPalette(seed) : DEFAULT_PALETTE);
       return;
     }
+
     sampleImagePalette(albumArtUrl).then((sampled) => {
       if (cancelled) return;
-      if (sampled) {
-        setPalette(sampled);
-      } else {
-        setPalette(hashPalette(seed || albumArtUrl));
-      }
+      applyNextPalette(sampled ?? hashPalette(seed || albumArtUrl));
     });
+
     return () => {
       cancelled = true;
     };
-  }, [albumArtUrl, seed]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, albumArtUrl, seed]);
+
+  useEffect(() => {
+    if (albumArtUrl === shownArtUrl) return;
+    setPrevArtUrl(shownArtUrl);
+    setShownArtUrl(albumArtUrl);
+    setIncomingLoaded(!albumArtUrl);
+  }, [albumArtUrl, shownArtUrl]);
+
+  const currentPalette = paletteSlots[activeSlot];
 
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none fixed inset-0 z-0 overflow-hidden transition-colors duration-700"
-      style={{ backgroundColor: palette.base }}
+      className="pointer-events-none fixed inset-0 z-0 overflow-hidden transition-colors duration-1000 ease-in-out"
+      style={{ backgroundColor: active ? currentPalette.base : "#101014" }}
     >
-      {/* Full-bleed blurred album art wash — works even without CORS */}
-      {albumArtUrl && (
-        <img
-          key={albumArtUrl}
-          src={albumArtUrl}
-          alt=""
-          decoding="async"
-          onLoad={() => setArtLoaded(true)}
-          className={`absolute inset-0 h-full w-full scale-125 transform-gpu object-cover blur-[72px] saturate-[1.85] brightness-[0.62] transition-opacity duration-700 ${
-            artLoaded ? "opacity-90" : "opacity-0"
-          }`}
-        />
-      )}
-
-      {/* Adaptive vibrant radial gradient mesh sampled from the album cover */}
+      {/* Adaptive gradient + blurred art layers fade in smoothly only when active (inside a room) */}
       <div
-        className="absolute inset-0 transition-opacity duration-700"
-        style={{
-          backgroundImage: [
-            `radial-gradient(85% 70% at 14% 12%, ${palette.c1} 0%, transparent 72%)`,
-            `radial-gradient(80% 70% at 88% 34%, ${palette.c2} 0%, transparent 74%)`,
-            `radial-gradient(85% 65% at 50% 96%, ${palette.c3} 0%, transparent 76%)`,
-          ].join(", "),
-        }}
-      />
-
-      {/* Rotated / Landscape soft gradient bleed to the album cover on the left side */}
-      {landscapeArtBleed && albumArtUrl && (
-        <div
-          className={`absolute inset-y-0 left-0 w-[56%] transition-opacity duration-700 ${
-            artLoaded ? "opacity-100" : "opacity-0"
-          }`}
-          style={{
-            WebkitMaskImage:
-              "linear-gradient(to right, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0.72) 48%, rgba(0,0,0,0.22) 78%, transparent 100%)",
-            maskImage:
-              "linear-gradient(to right, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0.72) 48%, rgba(0,0,0,0.22) 78%, transparent 100%)",
-          }}
-        >
+        className={`absolute inset-0 transition-opacity duration-1000 ease-in-out ${
+          active ? "opacity-100" : "opacity-0"
+        }`}
+      >
+        {/* Previous blurred album art held underneath during crossfade */}
+        {prevArtUrl && prevArtUrl !== shownArtUrl && (
           <img
-            src={albumArtUrl}
+            src={prevArtUrl}
             alt=""
             decoding="async"
-            className="h-full w-full scale-105 object-cover opacity-55 blur-[2px] saturate-125"
+            className="absolute inset-0 h-full w-full scale-125 transform-gpu object-cover opacity-90 blur-[72px] saturate-[1.85] brightness-[0.62]"
           />
-          <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/25 to-black/35" />
-        </div>
-      )}
+        )}
 
-      {/* Gentle readability scrim so white typography & lyrics stay crisp on bright covers */}
-      <div className="absolute inset-0 bg-gradient-to-b from-black/15 via-black/25 to-black/55" />
+        {/* Current blurred album art fading in smoothly */}
+        {shownArtUrl && (
+          <img
+            key={shownArtUrl}
+            src={shownArtUrl}
+            alt=""
+            decoding="async"
+            onLoad={() => setIncomingLoaded(true)}
+            className={`absolute inset-0 h-full w-full scale-125 transform-gpu object-cover blur-[72px] saturate-[1.85] brightness-[0.62] transition-opacity duration-1000 ease-in-out ${
+              incomingLoaded ? "opacity-90" : "opacity-0"
+            }`}
+          />
+        )}
+
+        {/* Double-buffered radial gradient mesh layers for true smooth color transitions */}
+        <div
+          className={`absolute inset-0 transition-opacity duration-1000 ease-in-out ${
+            activeSlot === 0 ? "opacity-100" : "opacity-0"
+          }`}
+          style={{ backgroundImage: buildMeshGradient(paletteSlots[0]) }}
+        />
+        <div
+          className={`absolute inset-0 transition-opacity duration-1000 ease-in-out ${
+            activeSlot === 1 ? "opacity-100" : "opacity-0"
+          }`}
+          style={{ backgroundImage: buildMeshGradient(paletteSlots[1]) }}
+        />
+
+        {/* Rotated / Landscape soft gradient bleed to the album cover on the left side */}
+        {landscapeArtBleed && (prevArtUrl || shownArtUrl) && (
+          <div
+            className="absolute inset-y-0 left-0 w-[56%]"
+            style={{
+              WebkitMaskImage:
+                "linear-gradient(to right, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0.72) 48%, rgba(0,0,0,0.22) 78%, transparent 100%)",
+              maskImage:
+                "linear-gradient(to right, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0.72) 48%, rgba(0,0,0,0.22) 78%, transparent 100%)",
+            }}
+          >
+            {prevArtUrl && prevArtUrl !== shownArtUrl && (
+              <img
+                src={prevArtUrl}
+                alt=""
+                decoding="async"
+                className="absolute inset-0 h-full w-full scale-105 object-cover opacity-55 blur-[2px] saturate-125"
+              />
+            )}
+            {shownArtUrl && (
+              <img
+                key={`bleed-${shownArtUrl}`}
+                src={shownArtUrl}
+                alt=""
+                decoding="async"
+                className={`absolute inset-0 h-full w-full scale-105 object-cover blur-[2px] saturate-125 transition-opacity duration-1000 ease-in-out ${
+                  incomingLoaded ? "opacity-55" : "opacity-0"
+                }`}
+              />
+            )}
+            <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/25 to-black/35" />
+          </div>
+        )}
+
+        {/* Gentle readability scrim so white typography & lyrics stay crisp on bright covers */}
+        <div className="absolute inset-0 bg-gradient-to-b from-black/15 via-black/25 to-black/55" />
+      </div>
     </div>
   );
 });
