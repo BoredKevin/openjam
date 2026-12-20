@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 Role = Literal["host", "cohost", "guest"]
@@ -33,6 +35,7 @@ PIN_MAX_ATTEMPTS = 5
 PIN_LOCKOUT_SEC = 300
 DEFAULT_HANDOFF_TTL_SEC = 300
 STALE_GUEST_GRACE_SEC = 120.0
+DEFAULT_BANS_PATH = Path.home() / ".openjam" / "bans.json"
 
 
 def _generate_pin() -> str:
@@ -104,6 +107,8 @@ class Member:
     isOnline: bool = True
     lastSeenAt: float = field(default_factory=time.time)
     disconnectedAt: float | None = None
+    deviceId: str | None = None
+    clientIp: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -133,6 +138,8 @@ class Member:
                 if data.get("disconnectedAt") is not None
                 else None
             ),
+            deviceId=(str(data["deviceId"]) if data.get("deviceId") else None),
+            clientIp=(str(data["clientIp"]) if data.get("clientIp") else None),
         )
 
 
@@ -315,6 +322,58 @@ class LyricsState:
 
 
 @dataclass
+class BanRecord:
+    banId: str
+    displayName: str
+    reason: str = ""
+    bannedBy: str = "Host"
+    bannedAt: float = field(default_factory=time.time)
+    memberId: str | None = None
+    deviceId: str | None = None
+    clientIp: str | None = None
+    banIp: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Public host-facing view (omits raw IP/device identifiers)."""
+        return {
+            "banId": self.banId,
+            "displayName": self.displayName,
+            "reason": self.reason,
+            "bannedBy": self.bannedBy,
+            "bannedAt": self.bannedAt,
+            "banIp": self.banIp,
+        }
+
+    def to_storage_dict(self) -> dict[str, Any]:
+        """Full record persisted to ~/.openjam/bans.json and handoff bundles."""
+        return {
+            "banId": self.banId,
+            "displayName": self.displayName,
+            "reason": self.reason,
+            "bannedBy": self.bannedBy,
+            "bannedAt": self.bannedAt,
+            "memberId": self.memberId,
+            "deviceId": self.deviceId,
+            "clientIp": self.clientIp,
+            "banIp": self.banIp,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> BanRecord:
+        return cls(
+            banId=str(data.get("banId") or secrets.token_urlsafe(8)),
+            displayName=str(data.get("displayName") or "Guest"),
+            reason=str(data.get("reason") or "")[:200],
+            bannedBy=str(data.get("bannedBy") or "Host"),
+            bannedAt=float(data.get("bannedAt") or time.time()),
+            memberId=str(data["memberId"]) if data.get("memberId") else None,
+            deviceId=str(data["deviceId"]) if data.get("deviceId") else None,
+            clientIp=str(data["clientIp"]) if data.get("clientIp") else None,
+            banIp=bool(data.get("banIp", False)),
+        )
+
+
+@dataclass
 class HandoffSession:
     token: str
     createdBy: str
@@ -332,7 +391,12 @@ class HandoffSession:
 class RoomState:
     """In-memory authoritative state for a single OpenJam room."""
 
-    def __init__(self, room_name: str = "OpenJam Room") -> None:
+    def __init__(
+        self,
+        room_name: str = "OpenJam Room",
+        *,
+        bans_path: str | Path | None = None,
+    ) -> None:
         self.roomName: str = room_name
         self.roomCode: str | None = None
         self.hostPin: str = _generate_pin()
@@ -349,6 +413,15 @@ class RoomState:
         self.autoplayPreview: list[dict[str, Any]] = []
         self.handoff: HandoffSession | None = None
         self._pinFailures: dict[str, tuple[int, float]] = {}
+        env_bans = os.environ.get("OPENJAM_BANS_PATH")
+        if bans_path is not None:
+            self._bansPath: Path | None = Path(bans_path) if str(bans_path) else None
+        elif env_bans is not None:
+            self._bansPath = Path(env_bans) if env_bans.strip() else None
+        else:
+            self._bansPath = DEFAULT_BANS_PATH
+        self.bans: dict[str, BanRecord] = {}
+        self._load_bans()
 
     def _bump_queue_revision(self) -> int:
         self.queueRevision += 1
@@ -374,7 +447,102 @@ class RoomState:
             return member
         return None
 
-    def join_guest(self, display_name: str) -> tuple[Member, str]:
+    def _load_bans(self) -> None:
+        if self._bansPath is None or not self._bansPath.exists():
+            return
+        try:
+            raw = json.loads(self._bansPath.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                for entry in raw:
+                    if isinstance(entry, dict):
+                        rec = BanRecord.from_dict(entry)
+                        self.bans[rec.banId] = rec
+        except Exception:
+            pass
+
+    def _save_bans(self) -> None:
+        if self._bansPath is None:
+            return
+        try:
+            self._bansPath.parent.mkdir(parents=True, exist_ok=True)
+            payload = [b.to_storage_dict() for b in self.bans.values()]
+            tmp = self._bansPath.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            tmp.replace(self._bansPath)
+        except Exception:
+            pass
+
+    def find_active_ban(
+        self,
+        *,
+        device_id: str | None = None,
+        client_ip: str | None = None,
+    ) -> BanRecord | None:
+        clean_dev = (device_id or "").strip()
+        clean_ip = (client_ip or "").strip()
+        for ban in self.bans.values():
+            if clean_dev and ban.deviceId and hmac.compare_digest(clean_dev, ban.deviceId):
+                return ban
+            if ban.banIp and clean_ip and ban.clientIp and hmac.compare_digest(clean_ip, ban.clientIp):
+                return ban
+        return None
+
+    def kick_member(self, member_id: str) -> tuple[Member | None, bool]:
+        member = self.members.pop(member_id, None)
+        votes_changed = False
+        if member_id in self.nowPlaying.skipVotes:
+            self.nowPlaying.skipVotes = [v for v in self.nowPlaying.skipVotes if v != member_id]
+            votes_changed = True
+        return member, votes_changed
+
+    def permaban_member(
+        self,
+        member_id: str,
+        *,
+        reason: str = "",
+        banned_by: str = "Host",
+        ban_ip: bool = False,
+    ) -> tuple[BanRecord | None, bool]:
+        target = self.members.pop(member_id, None)
+        if target is None:
+            return None, False
+        votes_changed = False
+        if member_id in self.nowPlaying.skipVotes:
+            self.nowPlaying.skipVotes = [v for v in self.nowPlaying.skipVotes if v != member_id]
+            votes_changed = True
+        should_ban_ip = bool(ban_ip and target.clientIp)
+        rec = BanRecord(
+            banId=secrets.token_urlsafe(8),
+            displayName=target.displayName,
+            reason=reason.strip()[:200],
+            bannedBy=banned_by.strip()[:40] or "Host",
+            memberId=target.memberId,
+            deviceId=target.deviceId,
+            clientIp=target.clientIp if should_ban_ip else None,
+            banIp=should_ban_ip,
+        )
+        self.bans[rec.banId] = rec
+        self._save_bans()
+        return rec, votes_changed
+
+    def delete_ban(self, ban_id: str) -> bool:
+        removed = self.bans.pop(ban_id, None)
+        if removed is None:
+            return False
+        self._save_bans()
+        return True
+
+    def bans_list(self) -> list[dict[str, Any]]:
+        ordered = sorted(self.bans.values(), key=lambda b: b.bannedAt, reverse=True)
+        return [b.to_dict() for b in ordered]
+
+    def join_guest(
+        self,
+        display_name: str,
+        *,
+        device_id: str | None = None,
+        client_ip: str | None = None,
+    ) -> tuple[Member, str]:
         member_id = secrets.token_urlsafe(9)
         color = AVATAR_COLORS[secrets.randbelow(len(AVATAR_COLORS))]
         member = Member(
@@ -382,6 +550,8 @@ class RoomState:
             displayName=display_name.strip()[:40] or "Guest",
             avatarColor=color,
             role="guest",
+            deviceId=(device_id or "").strip()[:128] or None,
+            clientIp=(client_ip or "").strip()[:64] or None,
         )
         self.members[member_id] = member
         return member, self.sign_token(member_id)
@@ -903,7 +1073,11 @@ class RoomState:
             "tokenSecretHex": self._tokenSecret.hex(),
             "brokerRevokeToken": self.brokerRevokeToken,
             "permissions": self.permissions.to_dict(),
-            "members": [m.to_dict() for m in self.members.values()],
+            "members": [
+                {**m.to_dict(), "deviceId": m.deviceId, "clientIp": m.clientIp}
+                for m in self.members.values()
+            ],
+            "bans": [b.to_storage_dict() for b in self.bans.values()],
             "queue": [i.to_dict() for i in self.queue],
             "queueRevision": self.queueRevision,
             "nowPlaying": self.nowPlaying.to_dict(),
@@ -955,6 +1129,10 @@ class RoomState:
         if isinstance(bundle.get("nowPlaying"), dict):
             state.nowPlaying = NowPlaying.from_dict(bundle["nowPlaying"])
         state.autoplayPreview = list(bundle.get("autoplayPreview") or [])
+        for raw_ban in bundle.get("bans") or []:
+            if isinstance(raw_ban, dict):
+                rec = BanRecord.from_dict(raw_ban)
+                state.bans[rec.banId] = rec
         return state
 
     def snapshot(self, member: Member | None = None) -> dict[str, Any]:

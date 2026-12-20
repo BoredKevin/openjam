@@ -68,6 +68,60 @@ class SSEBroadcaster:
     def has_active_connection(self, member_id: str) -> bool:
         return member_id in self.active_member_ids()
 
+    async def send_to_member(self, member_id: str, event: str, data: Any) -> None:
+        encoded = json.dumps(data)
+        sse_payload = f"event: {event}\ndata: {encoded}\n\n"
+        for q, mid in list(self._subscribers.items()):
+            if mid == member_id:
+                try:
+                    q.put_nowait(sse_payload)
+                except asyncio.QueueFull:
+                    self._subscribers.pop(q, None)
+
+        ws_payload = json.dumps({"event": event, "data": data})
+        for ws, mid in list(self._ws_subscribers.items()):
+            if mid == member_id:
+                try:
+                    await ws.send_text(ws_payload)
+                except Exception:
+                    self._ws_subscribers.pop(ws, None)
+
+    async def disconnect_member(
+        self, member_id: str, *, code: int = 4403, reason: str = "Removed"
+    ) -> None:
+        for ws, mid in list(self._ws_subscribers.items()):
+            if mid == member_id:
+                self._ws_subscribers.pop(ws, None)
+                try:
+                    await ws.close(code=code, reason=reason)
+                except Exception:
+                    pass
+        for q, mid in list(self._subscribers.items()):
+            if mid == member_id:
+                self._subscribers.pop(q, None)
+
+    async def broadcast_to_privileged(
+        self, room_state: RoomState, event: str, data: Any
+    ) -> None:
+        encoded = json.dumps(data)
+        sse_payload = f"event: {event}\ndata: {encoded}\n\n"
+        for q, mid in list(self._subscribers.items()):
+            member = room_state.members.get(mid) if mid else None
+            if member and room_state.is_privileged(member):
+                try:
+                    q.put_nowait(sse_payload)
+                except asyncio.QueueFull:
+                    self._subscribers.pop(q, None)
+
+        ws_payload = json.dumps({"event": event, "data": data})
+        for ws, mid in list(self._ws_subscribers.items()):
+            member = room_state.members.get(mid) if mid else None
+            if member and room_state.is_privileged(member):
+                try:
+                    await ws.send_text(ws_payload)
+                except Exception:
+                    self._ws_subscribers.pop(ws, None)
+
     async def broadcast(self, event: str, data: Any) -> None:
         encoded = json.dumps(data)
         payload = f"event: {event}\ndata: {encoded}\n\n"
@@ -122,6 +176,12 @@ class SSEBroadcaster:
 
 class JoinRequest(BaseModel):
     displayName: str = Field(min_length=1, max_length=40)
+    deviceId: str | None = Field(default=None, max_length=128)
+
+
+class MemberModerationRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=200)
+    banIp: bool = False
 
 
 class HostVerifyRequest(BaseModel):
@@ -529,8 +589,25 @@ def create_app(
         )
 
     @app.post("/api/join")
-    async def join_room(body: JoinRequest) -> dict[str, Any]:
-        member, token = room_state.join_guest(body.displayName)
+    async def join_room(body: JoinRequest, request: Request) -> Any:
+        client_ip = _client_ip(request)
+        active_ban = room_state.find_active_ban(
+            device_id=body.deviceId, client_ip=client_ip
+        )
+        if active_ban is not None:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={
+                    "detail": "You are permanently banned from this room",
+                    "code": "PERMABANNED",
+                    "reason": active_ban.reason,
+                },
+            )
+        member, token = room_state.join_guest(
+            body.displayName,
+            device_id=body.deviceId,
+            client_ip=client_ip,
+        )
         await broadcaster.broadcast("members_updated", room_state.snapshot()["members"])
         return {
             "memberId": member.memberId,
@@ -996,6 +1073,7 @@ def create_app(
     async def manage_member(
         member_id: str,
         action: Literal["promote", "demote", "kick", "ban", "mute", "unmute"],
+        body: MemberModerationRequest | None = None,
         actor: Member = Depends(_extract_member),
     ) -> dict[str, Any]:
         target = room_state.members.get(member_id)
@@ -1010,14 +1088,44 @@ def create_app(
         _enforce(actor, action_map[action], target_member=target)
         assert target is not None
 
+        reason = (body.reason or "").strip()[:200] if body else ""
+        ban_ip = bool(body.banIp) if body else False
+        votes_changed = False
+        ban_record = None
+
         if action == "promote":
             target.role = "cohost"
         elif action == "demote":
             target.role = "guest"
         elif action == "kick":
-            room_state.members.pop(member_id, None)
+            _, votes_changed = room_state.kick_member(member_id)
+            await broadcaster.send_to_member(
+                member_id,
+                "member_removed",
+                {
+                    "action": "kick",
+                    "reason": reason,
+                    "roomName": room_state.roomName,
+                },
+            )
+            await broadcaster.disconnect_member(member_id, code=4403, reason="Kicked")
         elif action == "ban":
-            target.isBanned = True
+            ban_record, votes_changed = room_state.permaban_member(
+                member_id,
+                reason=reason,
+                banned_by=actor.displayName,
+                ban_ip=ban_ip,
+            )
+            await broadcaster.send_to_member(
+                member_id,
+                "member_removed",
+                {
+                    "action": "ban",
+                    "reason": reason,
+                    "roomName": room_state.roomName,
+                },
+            )
+            await broadcaster.disconnect_member(member_id, code=4403, reason="Permabanned")
         elif action == "mute":
             target.isMuted = True
         elif action == "unmute":
@@ -1025,8 +1133,39 @@ def create_app(
 
         members_snapshot = room_state.snapshot()["members"]
         await broadcaster.broadcast("members_updated", members_snapshot)
+        if votes_changed:
+            await broadcaster.broadcast("now_playing", room_state.nowPlaying.to_dict())
+        if action == "ban":
+            await broadcaster.broadcast_to_privileged(
+                room_state, "bans_updated", room_state.bans_list()
+            )
         if action in ("promote", "demote"):
             await _broadcast_queue()
-        return {"ok": True, "members": members_snapshot}
+
+        resp: dict[str, Any] = {"ok": True, "members": members_snapshot}
+        if ban_record is not None:
+            resp["ban"] = ban_record.to_dict()
+            resp["bans"] = room_state.bans_list()
+        return resp
+
+    @app.get("/api/bans")
+    async def list_bans(member: Member = Depends(_extract_member)) -> dict[str, Any]:
+        _enforce(member, "bans:read")
+        return {"bans": room_state.bans_list()}
+
+    @app.delete("/api/bans/{ban_id}")
+    async def delete_ban(
+        ban_id: str,
+        member: Member = Depends(_extract_member),
+    ) -> dict[str, Any]:
+        _enforce(member, "member:unban")
+        removed = room_state.delete_ban(ban_id)
+        if not removed:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Ban record not found"
+            )
+        bans = room_state.bans_list()
+        await broadcaster.broadcast_to_privileged(room_state, "bans_updated", bans)
+        return {"ok": True, "bans": bans}
 
     return app

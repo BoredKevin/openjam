@@ -25,6 +25,8 @@ AuthzAction = Literal[
     "member:demote",
     "member:kick",
     "member:ban",
+    "member:unban",
+    "bans:read",
     "member:mute",
     "member:unmute",
     "host:transfer",
@@ -138,7 +140,7 @@ def authorize(
             return _allow()
         return _deny("Playback control requires host or co-host privileges")
 
-    if action in ("permissions:update", "device:select"):
+    if action in ("permissions:update", "device:select", "bans:read", "member:unban"):
         if privileged:
             return _allow()
         return _deny("Host or co-host privileges required")
