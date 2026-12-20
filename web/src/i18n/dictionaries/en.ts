@@ -144,6 +144,7 @@ export const en = {
   lyricsSyncLine: "Synced",
   lyricsUnsyncedNotice: "Plain lyrics (not time-synced)",
   lyricsTapToSeek: "Tap a line to seek",
+  lyricsResumeAutoscroll: "Resume autoscroll",
   lyricsOffsetHint: "Adjust lyrics timing on this device",
   lyricsOffsetEarlier: "Shift lyrics earlier",
   lyricsOffsetLater: "Shift lyrics later",

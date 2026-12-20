@@ -17,11 +17,8 @@ export function coalesceSyllablesToWords(lyrics: Lyric[]): Lyric[] {
 
       if (!currentWord) {
         currentWord = {
-          startTimeMs: part.startTimeMs,
-          durationMs: part.durationMs,
+          ...part,
           words: partText.endsWith("-") ? partText.slice(0, -1) : partText,
-          isBackground: part.isBackground,
-          explicit: part.explicit,
         };
       } else {
         const prevText = currentWord.words;
@@ -29,15 +26,20 @@ export function coalesceSyllablesToWords(lyrics: Lyric[]): Lyric[] {
         const thisStartsWithSpace = /^\s/.test(partText);
         const prevHadHyphen =
           part.words.startsWith("-") || line.parts[i - 1]?.words?.endsWith("-");
+        const backgroundChanged =
+          Boolean(currentWord.isBackground) !== Boolean(part.isBackground);
+        const explicitChanged =
+          Boolean(currentWord.explicit) !== Boolean(part.explicit);
 
-        if ((prevEndsWithSpace || thisStartsWithSpace) && !prevHadHyphen) {
+        if (
+          backgroundChanged ||
+          explicitChanged ||
+          ((prevEndsWithSpace || thisStartsWithSpace) && !prevHadHyphen)
+        ) {
           newParts.push(currentWord);
           currentWord = {
-            startTimeMs: part.startTimeMs,
-            durationMs: part.durationMs,
+            ...part,
             words: partText.endsWith("-") ? partText.slice(0, -1) : partText,
-            isBackground: part.isBackground,
-            explicit: part.explicit,
           };
         } else {
           let appendText = partText;

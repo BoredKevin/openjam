@@ -18,8 +18,10 @@ export interface BraccatoLyricsElement extends HTMLElement {
   host?: {
     getScrollElement?: () => HTMLElement | null;
   };
+  resumeAutoscroll?: () => void;
   renderer?: {
     noteUserScroll: () => void;
+    resumeAutoscroll?: () => void;
   };
   status?: string;
 }

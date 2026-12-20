@@ -146,6 +146,7 @@ export const id: Dictionary = {
   lyricsSyncLine: "Tersinkron",
   lyricsUnsyncedNotice: "Lirik teks biasa (tanpa penanda waktu)",
   lyricsTapToSeek: "Ketuk baris untuk melompat",
+  lyricsResumeAutoscroll: "Lanjutkan gulir otomatis",
   lyricsOffsetHint: "Sesuaikan waktu lirik di perangkat ini",
   lyricsOffsetEarlier: "Majukan lirik",
   lyricsOffsetLater: "Mundurkan lirik",

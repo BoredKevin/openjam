@@ -4,7 +4,7 @@ import "@braccato/core/element";
 import "@braccato/core/styles/variables.css";
 import "@braccato/core/styles/lyrics.css";
 import "@braccato/core/styles/instrumental.css";
-import { ExternalLink, Loader2, Minus, Music2, Plus, RotateCcw, Sparkles } from "lucide-react";
+import { ExternalLink, Focus, Loader2, Minus, Music2, Plus, RotateCcw, Sparkles } from "lucide-react";
 import { useT } from "../../i18n";
 import { coalesceSyllablesToWords } from "../../lib/lyricsCoalesce";
 import type { BraccatoLyricsElement } from "../../types/braccato";
@@ -134,6 +134,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
   const { t } = useT();
   const isPrivileged = role === "host" || role === "cohost";
   const [offsetMs, setOffsetMs] = useState<number>(loadSavedOffsetMs);
+  const [autoscrollPaused, setAutoscrollPaused] = useState<boolean>(false);
 
   const lyricsElementRef = useRef<BraccatoLyricsElement | null>(null);
   const nowPlayingRef = useRef(nowPlaying);
@@ -208,6 +209,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
     let postLoadRaf: number | null = null;
     if (parsedLyrics !== prevLyricsRef.current) {
       prevLyricsRef.current = parsedLyrics;
+      setAutoscrollPaused(false);
       el.lyrics = parsedLyrics;
       if (parsedLyrics && parsedLyrics.length > 0) {
         const snapToLive = () => {
@@ -321,6 +323,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
     if (!el || !hasSyncedLyrics) return;
 
     const handleLineClick = (event: Event) => {
+      setAutoscrollPaused(false);
       if (!isPrivilegedRef.current || !onSeekRef.current) return;
       const detail = (event as CustomEvent<{ timeS?: number }>).detail;
       if (typeof detail?.timeS === "number") {
@@ -329,17 +332,50 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
       }
     };
 
-    const handleScroll = () => {
+    const markUserScrolled = () => {
       el.renderer?.noteUserScroll();
+      setAutoscrollPaused(true);
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === "ArrowUp" ||
+        event.key === "ArrowDown" ||
+        event.key === "PageUp" ||
+        event.key === "PageDown" ||
+        event.key === "Home" ||
+        event.key === "End"
+      ) {
+        markUserScrolled();
+      }
     };
 
     el.addEventListener("braccato:line-click", handleLineClick);
-    el.addEventListener("scroll", handleScroll, { passive: true });
+    el.addEventListener("wheel", markUserScrolled, { passive: true });
+    el.addEventListener("touchmove", markUserScrolled, { passive: true });
+    el.addEventListener("keydown", handleKeyDown);
     return () => {
       el.removeEventListener("braccato:line-click", handleLineClick);
-      el.removeEventListener("scroll", handleScroll);
+      el.removeEventListener("wheel", markUserScrolled);
+      el.removeEventListener("touchmove", markUserScrolled);
+      el.removeEventListener("keydown", handleKeyDown);
     };
   }, [hasSyncedLyrics]);
+
+  const handleResumeAutoscroll = () => {
+    const el = lyricsElementRef.current;
+    setAutoscrollPaused(false);
+    if (!el) return;
+    if (typeof el.renderer?.resumeAutoscroll === "function") {
+      el.renderer.resumeAutoscroll();
+    } else if (typeof el.resumeAutoscroll === "function") {
+      el.resumeAutoscroll();
+    } else {
+      const activeLine = el.querySelector<HTMLElement>(".blyrics--active");
+      activeLine?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    el.currentTime = computeTimeSec();
+  };
 
   const offsetSecondsLabel = `${offsetMs >= 0 ? "+" : ""}${(offsetMs / 1000).toFixed(1)}s`;
   const syncBadgeLabel =
@@ -486,18 +522,31 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
             <span>{t("lyricsLoading")}</span>
           </div>
         ) : hasSyncedLyrics ? (
-          <div className="flex h-full flex-col">
-            <braccato-lyrics
-              ref={lyricsElementRef}
-              className={`block min-h-0 flex-1 w-full select-none overflow-y-auto ${
-                isPrivileged ? "cursor-pointer" : "cursor-default"
-              }`}
-              style={{
-                display: "block",
-                height: "100%",
-                overflowY: "auto",
-              }}
-            />
+          <div className="relative flex h-full flex-col">
+            <div className="relative min-h-0 flex-1">
+              <braccato-lyrics
+                ref={lyricsElementRef}
+                className={`block h-full w-full select-none overflow-y-auto ${
+                  isPrivileged ? "cursor-pointer" : "cursor-default"
+                }`}
+                style={{
+                  display: "block",
+                  height: "100%",
+                  overflowY: "auto",
+                }}
+              />
+              {autoscrollPaused && (
+                <button
+                  type="button"
+                  onClick={handleResumeAutoscroll}
+                  aria-label={t("lyricsResumeAutoscroll")}
+                  title={t("lyricsResumeAutoscroll")}
+                  className="absolute bottom-3 right-3 z-10 flex h-9 w-9 items-center justify-center rounded-full border border-white/20 bg-black/60 text-white/90 shadow-lg backdrop-blur-md transition hover:scale-105 hover:bg-black/75 hover:text-white active:scale-95"
+                >
+                  <Focus className="h-4 w-4" />
+                </button>
+              )}
+            </div>
             {renderAttribution(
               "mt-2 flex shrink-0 items-center justify-between gap-2 border-t border-white/10 pt-2.5 text-[11px] text-white/50"
             )}
