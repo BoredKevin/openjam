@@ -36,6 +36,9 @@ PIN_LOCKOUT_SEC = 300
 DEFAULT_HANDOFF_TTL_SEC = 300
 STALE_GUEST_GRACE_SEC = 120.0
 DEFAULT_BANS_PATH = Path.home() / ".openjam" / "bans.json"
+DEFAULT_SETTINGS_PATH = Path.home() / ".openjam" / "settings.json"
+GLOBAL_LYRICS_OFFSET_MIN_MS = -5000
+GLOBAL_LYRICS_OFFSET_MAX_MS = 5000
 
 
 def _generate_pin() -> str:
@@ -53,6 +56,14 @@ def _normalize_status(raw: str | None) -> QueueStatus:
     return "queued"
 
 
+def _clamp_global_lyrics_offset(raw: Any) -> int:
+    try:
+        val = int(round(float(raw)))
+    except (TypeError, ValueError):
+        return 0
+    return max(GLOBAL_LYRICS_OFFSET_MIN_MS, min(GLOBAL_LYRICS_OFFSET_MAX_MS, val))
+
+
 @dataclass
 class Permissions:
     allowGuestQueue: bool = True
@@ -65,8 +76,10 @@ class Permissions:
     blockExplicit: bool = False
     allowDuplicateTracks: bool = False
     maxQueuedPerGuest: int = 5
+    globalLyricsOffsetMs: int = 0
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_persisted_dict(self) -> dict[str, Any]:
+        """Room permissions persisted to ~/.openjam/settings.json (excludes session-only global delay)."""
         return {
             "allowGuestQueue": self.allowGuestQueue,
             "requireApproval": self.requireApproval,
@@ -78,6 +91,12 @@ class Permissions:
             "blockExplicit": self.blockExplicit,
             "allowDuplicateTracks": self.allowDuplicateTracks,
             "maxQueuedPerGuest": self.maxQueuedPerGuest,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **self.to_persisted_dict(),
+            "globalLyricsOffsetMs": _clamp_global_lyrics_offset(self.globalLyricsOffsetMs),
         }
 
     @classmethod
@@ -93,6 +112,7 @@ class Permissions:
             blockExplicit=bool(data.get("blockExplicit", False)),
             allowDuplicateTracks=bool(data.get("allowDuplicateTracks", False)),
             maxQueuedPerGuest=int(data.get("maxQueuedPerGuest", 5)),
+            globalLyricsOffsetMs=_clamp_global_lyrics_offset(data.get("globalLyricsOffsetMs", 0)),
         )
 
 
@@ -393,11 +413,12 @@ class RoomState:
 
     def __init__(
         self,
-        room_name: str = "OpenJam Room",
+        room_name: str | None = None,
         *,
         bans_path: str | Path | None = None,
+        settings_path: str | Path | None = None,
     ) -> None:
-        self.roomName: str = room_name
+        self.roomName: str = "OpenJam Room"
         self.roomCode: str | None = None
         self.hostPin: str = _generate_pin()
         self._tokenSecret: bytes = secrets.token_bytes(32)
@@ -420,8 +441,21 @@ class RoomState:
             self._bansPath = Path(env_bans) if env_bans.strip() else None
         else:
             self._bansPath = DEFAULT_BANS_PATH
+        env_settings = os.environ.get("OPENJAM_SETTINGS_PATH")
+        if settings_path is not None:
+            self._settingsPath: Path | None = Path(settings_path) if str(settings_path) else None
+        elif env_settings is not None:
+            self._settingsPath = Path(env_settings) if env_settings.strip() else None
+        else:
+            self._settingsPath = DEFAULT_SETTINGS_PATH
         self.bans: dict[str, BanRecord] = {}
         self._load_bans()
+        self._load_settings()
+        if room_name is not None and room_name.strip():
+            cleaned_name = room_name.strip()
+            if cleaned_name != self.roomName:
+                self.roomName = cleaned_name
+                self.save_settings()
 
     def _bump_queue_revision(self) -> int:
         self.queueRevision += 1
@@ -469,6 +503,40 @@ class RoomState:
             tmp = self._bansPath.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
             tmp.replace(self._bansPath)
+        except Exception:
+            pass
+
+    def _load_settings(self) -> None:
+        if self._settingsPath is None or not self._settingsPath.exists():
+            return
+        try:
+            raw = json.loads(self._settingsPath.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            saved_name = raw.get("roomName")
+            if isinstance(saved_name, str) and saved_name.strip():
+                self.roomName = saved_name.strip()
+            saved_perms = raw.get("permissions")
+            if isinstance(saved_perms, dict):
+                loaded = Permissions.from_dict(saved_perms)
+                # Global lyrics delay is strictly session-only and always resets to 0 on startup.
+                loaded.globalLyricsOffsetMs = 0
+                self.permissions = loaded
+        except Exception:
+            pass
+
+    def save_settings(self) -> None:
+        if self._settingsPath is None:
+            return
+        try:
+            self._settingsPath.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "roomName": self.roomName,
+                "permissions": self.permissions.to_persisted_dict(),
+            }
+            tmp = self._settingsPath.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            tmp.replace(self._settingsPath)
         except Exception:
             pass
 
@@ -1099,8 +1167,16 @@ class RoomState:
         return True
 
     @classmethod
-    def from_handoff_bundle(cls, bundle: dict[str, Any]) -> RoomState:
-        state = cls(room_name=str(bundle.get("roomName") or "OpenJam Room"))
+    def from_handoff_bundle(
+        cls,
+        bundle: dict[str, Any],
+        *,
+        bans_path: str | Path | None = None,
+        settings_path: str | Path | None = None,
+    ) -> RoomState:
+        state = cls(room_name=None, bans_path=bans_path, settings_path=settings_path)
+        if bundle.get("roomName"):
+            state.roomName = str(bundle["roomName"])
         state.roomCode = bundle.get("roomCode")
         if bundle.get("hostPin"):
             state.hostPin = str(bundle["hostPin"])

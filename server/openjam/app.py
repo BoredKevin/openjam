@@ -234,6 +234,7 @@ class PermissionsPatchRequest(BaseModel):
     blockExplicit: bool | None = None
     allowDuplicateTracks: bool | None = None
     maxQueuedPerGuest: int | None = Field(default=None, ge=1, le=50)
+    globalLyricsOffsetMs: int | None = Field(default=None, ge=-5000, le=5000)
 
 
 def _cors_origins() -> list[str]:
@@ -1065,6 +1066,8 @@ def create_app(
         updates = body.model_dump(exclude_none=True)
         for key, val in updates.items():
             setattr(room_state.permissions, key, val)
+        if any(k != "globalLyricsOffsetMs" for k in updates):
+            room_state.save_settings()
         perms = room_state.permissions.to_dict()
         await broadcaster.broadcast("permissions_updated", perms)
         return {"permissions": perms}
