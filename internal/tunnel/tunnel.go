@@ -10,7 +10,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -162,7 +164,13 @@ func (m *Manager) spawnTunnel(ctx context.Context, timeout time.Duration) (strin
 	}
 
 	localURL := fmt.Sprintf("http://127.0.0.1:%d", m.port)
-	cmd := exec.Command(binPath, "tunnel", "--url", localURL)
+	args := []string{"tunnel", "--no-autoupdate"}
+	if cfgPath, err := m.emptyConfigFile(); err == nil {
+		args = append(args, "--config", cfgPath)
+	}
+	args = append(args, "--url", localURL)
+	cmd := exec.Command(binPath, args...)
+	hideSubprocessWindow(cmd)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		return "", err
@@ -360,4 +368,22 @@ func (m *Manager) Stop(revoke bool) error {
 		_, _ = cmd.Process.Wait()
 	}
 	return nil
+}
+
+// emptyConfigFile ensures an empty YAML file exists inside configDir so cloudflared
+// never loads an existing ~/.cloudflared/config.yml from another installation.
+func (m *Manager) emptyConfigFile() (string, error) {
+	if m.configDir == "" {
+		return "", errors.New("no configDir set")
+	}
+	if err := os.MkdirAll(m.configDir, 0o700); err != nil {
+		return "", err
+	}
+	p := filepath.Join(m.configDir, "cloudflared-quick.yml")
+	if _, err := os.Stat(p); err != nil {
+		if err := os.WriteFile(p, []byte(""), 0o600); err != nil {
+			return "", err
+		}
+	}
+	return p, nil
 }

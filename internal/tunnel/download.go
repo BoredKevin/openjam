@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"time"
@@ -50,15 +49,14 @@ func DownloadURL(goos, goarch string) (string, error) {
 	return "", fmt.Errorf("unsupported platform for cloudflared download: %s/%s", goos, goarch)
 }
 
-// EnsureBinary checks PATH and configDir/bin/cloudflared, downloading on demand if missing.
+// EnsureBinary ensures OpenJam's own cloudflared binary exists under configDir/bin,
+// downloading it on demand. It intentionally avoids system PATH binaries (e.g. a
+// pre-installed Program Files service) so OpenJam always runs an isolated quick tunnel.
 func EnsureBinary(ctx context.Context, configDir string, onProgress func(string)) (string, error) {
 	name := BinaryName()
-	if found, err := exec.LookPath(name); err == nil {
-		return found, nil
-	}
 	destDir := filepath.Join(configDir, "bin")
 	dest := filepath.Join(destDir, name)
-	if info, err := os.Stat(dest); err == nil && !info.IsDir() {
+	if info, err := os.Stat(dest); err == nil && !info.IsDir() && info.Size() > 0 {
 		return dest, nil
 	}
 

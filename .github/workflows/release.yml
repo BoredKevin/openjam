@@ -28,7 +28,7 @@ jobs:
         include:
           - goos: windows
             goarch: amd64
-            ldflags: "-s -w -H=windowsgui"
+            ldflags: "-s -w"
             artifact: openjam-windows-amd64.exe
           - goos: linux
             goarch: amd64
