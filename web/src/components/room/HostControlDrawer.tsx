@@ -433,6 +433,67 @@ export function HostControlDrawer({
                             </button>
                           </div>
                         </div>
+
+                        <div className="py-3">
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <span className="block text-sm text-white/85">
+                                {t("permGlobalLyricsDelay")}
+                              </span>
+                              <span className="block text-[11px] text-white/45">
+                                {t("permGlobalLyricsDelayHint")}
+                              </span>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void onUpdatePermissions({
+                                    globalLyricsOffsetMs: Math.max(
+                                      -5000,
+                                      (permissions.globalLyricsOffsetMs ?? 0) - 100
+                                    ),
+                                  })
+                                }
+                                className="flex h-7 w-7 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20"
+                                aria-label="Decrease global lyrics delay"
+                              >
+                                <Minus className="h-3.5 w-3.5" />
+                              </button>
+                              <span className="tabular-nums w-12 text-center text-xs font-semibold text-white">
+                                {`${(permissions.globalLyricsOffsetMs ?? 0) > 0 ? "+" : ""}${(
+                                  (permissions.globalLyricsOffsetMs ?? 0) / 1000
+                                ).toFixed(1)}s`}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void onUpdatePermissions({
+                                    globalLyricsOffsetMs: Math.min(
+                                      5000,
+                                      (permissions.globalLyricsOffsetMs ?? 0) + 100
+                                    ),
+                                  })
+                                }
+                                className="flex h-7 w-7 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20"
+                                aria-label="Increase global lyrics delay"
+                              >
+                                <Plus className="h-3.5 w-3.5" />
+                              </button>
+                              {(permissions.globalLyricsOffsetMs ?? 0) !== 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void onUpdatePermissions({ globalLyricsOffsetMs: 0 })
+                                  }
+                                  className="ml-0.5 rounded-full bg-white/10 px-2 py-1 text-[10px] font-medium text-white/75 hover:bg-white/20 hover:text-white"
+                                >
+                                  {t("globalLyricsDelayReset")}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
                       </div>
                     </section>
 

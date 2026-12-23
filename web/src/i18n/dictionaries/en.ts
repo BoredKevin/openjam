@@ -174,6 +174,9 @@ export const en = {
   toastMemberKicked: "Member kicked",
   toastMemberBanned: "Member permabanned",
   toastBanRemoved: "Permaban removed",
+  permGlobalLyricsDelay: "Global Lyrics Delay",
+  permGlobalLyricsDelayHint: "Shifts lyrics timing for everyone in this session (resets on restart)",
+  globalLyricsDelayReset: "Reset",
 } as const;
 
 export type TranslationKey = keyof typeof en;

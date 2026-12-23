@@ -1110,6 +1110,12 @@ export function App() {
     saveLyricsOffsetMs(0);
   }, []);
 
+  const globalLyricsOffsetMs = snapshot?.permissions.globalLyricsOffsetMs ?? 0;
+  const effectiveLyricsOffsetMs = Math.max(
+    -10000,
+    Math.min(10000, globalLyricsOffsetMs + lyricsOffsetMs)
+  );
+
   const hasSyncedLyricsReady = Boolean(
     snapshot?.lyrics &&
       snapshot.lyrics.status === "ready" &&
@@ -1380,7 +1386,7 @@ export function App() {
                           nowPlaying={snapshot.nowPlaying}
                           lyrics={snapshot.lyrics ?? null}
                           role={session.role}
-                          offsetMs={lyricsOffsetMs}
+                          offsetMs={effectiveLyricsOffsetMs}
                           onSeek={
                             isPrivileged
                               ? (positionMs) => {
@@ -1424,7 +1430,7 @@ export function App() {
                           nowPlaying={snapshot.nowPlaying}
                           lyrics={snapshot.lyrics ?? null}
                           role={session.role}
-                          offsetMs={lyricsOffsetMs}
+                          offsetMs={effectiveLyricsOffsetMs}
                           onTapLyrics={revealLyricsControls}
                           onSeek={
                             isPrivileged

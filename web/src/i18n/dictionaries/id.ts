@@ -176,4 +176,7 @@ export const id: Dictionary = {
   toastMemberKicked: "Anggota dikeluarkan",
   toastMemberBanned: "Anggota diblokir permanen",
   toastBanRemoved: "Blokir permanen dihapus",
+  permGlobalLyricsDelay: "Penundaan Lirik Global",
+  permGlobalLyricsDelayHint: "Menggeser waktu lirik untuk semua pendengar sesi ini (reset saat restart)",
+  globalLyricsDelayReset: "Reset",
 };

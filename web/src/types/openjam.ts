@@ -13,6 +13,7 @@ export interface Permissions {
   blockExplicit: boolean;
   allowDuplicateTracks: boolean;
   maxQueuedPerGuest: number;
+  globalLyricsOffsetMs?: number;
 }
 
 export interface BanRecord {
