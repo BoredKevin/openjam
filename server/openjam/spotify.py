@@ -172,6 +172,21 @@ async def _browser_login_with_fallback(saved: SavedSession | None) -> AsyncClien
         raise last_exc
 
 
+def _normalize_sp_dc(raw: str | None) -> str:
+    """Extract a clean sp_dc cookie value from raw token, sp_dc=..., or Cookie header."""
+    if not raw:
+        return ""
+    text = raw.strip().strip('"').strip("'")
+    if not text:
+        return ""
+    if "sp_dc=" in text:
+        for part in text.split(";"):
+            part = part.strip()
+            if part.startswith("sp_dc="):
+                return part.split("=", 1)[1].strip().strip('"').strip("'")
+    return text.split(";", 1)[0].strip()
+
+
 def _normalize_volume_percent(raw: Any, default: int = 100) -> int:
     """Normalize Spotify Connect volume (either 0..100 or 16-bit 0..65535) to 0..100."""
     if raw is None:
@@ -218,15 +233,30 @@ class SpotifyService:
         self._refresh_backoff: float = FALLBACK_REFRESH_INTERVAL_SEC
         self._rate_limited_until: float = 0.0
 
-    async def connect(self, *, interactive: bool = True) -> bool:
+    async def _open_with_sp_dc(self, saved: SavedSession, cookie: str) -> AsyncClient:
+        """Authenticate using sp_dc, saving to keyring when available and falling back to in-memory."""
+        try:
+            await asyncio.to_thread(saved.save, cookie)
+            return await saved.open()
+        except Exception as keyring_exc:
+            logger.info(
+                "System keyring unavailable (%s); using in-memory sp_dc session.",
+                keyring_exc,
+            )
+            return await AsyncClient.from_cookies(f"sp_dc={cookie}")
+
+    async def connect(self, *, interactive: bool = True, sp_dc: str | None = None) -> bool:
         """Authenticate with SpotAPI and start the Connect player + polling loop."""
         saved = SavedSession()
-        cookie = os.environ.get("SPOTIFY_COOKIE", "").strip()
+        cookie = (
+            _normalize_sp_dc(sp_dc)
+            or _normalize_sp_dc(os.environ.get("OPENJAM_SP_DC"))
+            or _normalize_sp_dc(os.environ.get("SPOTIFY_COOKIE"))
+        )
 
         if cookie:
             try:
-                await asyncio.to_thread(saved.save, cookie)
-                self.client = await saved.open()
+                self.client = await self._open_with_sp_dc(saved, cookie)
             except Exception as exc:
                 logger.warning("Spotify authentication failed: %s", exc, exc_info=logger.isEnabledFor(logging.DEBUG))
                 return False
@@ -270,10 +300,10 @@ class SpotifyService:
                             ).strip()
                         except EOFError:
                             pasted = ""
-                        if pasted:
+                        cleaned_paste = _normalize_sp_dc(pasted)
+                        if cleaned_paste:
                             try:
-                                await asyncio.to_thread(saved.save, pasted)
-                                self.client = await saved.open()
+                                self.client = await self._open_with_sp_dc(saved, cleaned_paste)
                             except Exception as paste_exc:
                                 logger.warning("Failed to open pasted sp_dc session: %s", paste_exc)
                                 return False

@@ -38,11 +38,12 @@ def render_ascii_qr(url: str) -> str:
     return buf.getvalue()
 
 
-async def _wait_for_local_server(port: int, timeout_sec: float = 10.0) -> None:
+async def _wait_for_local_server(port: int, host: str = "127.0.0.1", timeout_sec: float = 10.0) -> None:
+    probe_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     deadline = asyncio.get_running_loop().time() + timeout_sec
     while asyncio.get_running_loop().time() < deadline:
         try:
-            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            reader, writer = await asyncio.open_connection(probe_host, port)
             writer.close()
             await writer.wait_closed()
             return
@@ -54,10 +55,12 @@ async def _wait_for_local_server(port: int, timeout_sec: float = 10.0) -> None:
 async def _run_host_lifecycle(
     *,
     state: RoomState,
+    host: str = "127.0.0.1",
     port: int,
     no_tunnel: bool,
     no_spotify: bool,
     broker_url: str,
+    sp_dc: str | None = None,
     debug: bool = False,
     takeover_code: str | None = None,
     takeover_old_tunnel: str | None = None,
@@ -77,13 +80,13 @@ async def _run_host_lifecycle(
     spotify = app.state.spotify
 
     if not no_spotify:
-        connected = await spotify.connect(interactive=True)
+        connected = await spotify.connect(interactive=True, sp_dc=sp_dc)
         if not connected:
             print("Warning: Spotify Connect not active; search still works via Public API.")
 
     config = uvicorn.Config(
         app,
-        host="127.0.0.1",
+        host=host,
         port=port,
         log_level="debug" if debug else "warning",
     )
@@ -100,8 +103,8 @@ async def _run_host_lifecycle(
     tunnel_mgr: TunnelManager | None = None
 
     try:
-        logger.info("Starting local OpenJam server on 127.0.0.1:%d...", port)
-        await _wait_for_local_server(port)
+        logger.info("Starting local OpenJam server on %s:%d...", host, port)
+        await _wait_for_local_server(port, host=host)
 
         if takeover_code and takeover_old_tunnel and takeover_handoff_token:
             if no_tunnel:
@@ -140,7 +143,7 @@ async def _run_host_lifecycle(
             print("Press Ctrl+C to close the room and revoke the code.\n", flush=True)
         elif no_tunnel:
             print("\n=== OpenJam Host Ready (Local Mode) ===")
-            print(f"Local URL : http://127.0.0.1:{port}")
+            print(f"Local URL : http://{host}:{port}")
             print(f"Host PIN  : {state.hostPin}")
             print("=======================================\n", flush=True)
         else:
@@ -188,20 +191,24 @@ async def _run_host_lifecycle(
 
 async def _run_start(
     *,
+    host: str = "127.0.0.1",
     port: int,
     no_tunnel: bool,
     no_spotify: bool,
     broker_url: str,
-    room_name: str,
+    room_name: str | None,
+    sp_dc: str | None = None,
     debug: bool = False,
 ) -> int:
     state = RoomState(room_name=room_name)
     return await _run_host_lifecycle(
         state=state,
+        host=host,
         port=port,
         no_tunnel=no_tunnel,
         no_spotify=no_spotify,
         broker_url=broker_url,
+        sp_dc=sp_dc,
         debug=debug,
     )
 
@@ -211,10 +218,12 @@ async def _run_takeover(
     code: str,
     handoff_token: str,
     old_tunnel_url: str | None,
+    host: str = "127.0.0.1",
     port: int,
     no_tunnel: bool,
     no_spotify: bool,
     broker_url: str,
+    sp_dc: str | None = None,
     debug: bool = False,
 ) -> int:
     cleaned_code = "".join(ch for ch in code if ch.isdigit())
@@ -246,10 +255,12 @@ async def _run_takeover(
 
     return await _run_host_lifecycle(
         state=state,
+        host=host,
         port=port,
         no_tunnel=no_tunnel,
         no_spotify=no_spotify,
         broker_url=broker,
+        sp_dc=sp_dc,
         debug=debug,
         takeover_code=cleaned_code or state.roomCode,
         takeover_old_tunnel=source_tunnel,
@@ -262,7 +273,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     start_p = sub.add_parser("start", help="Start the OpenJam Host server and tunnel")
+    start_p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1; use 0.0.0.0 behind a proxy)")
     start_p.add_argument("--port", type=int, default=8000, help="Local port (default: 8000)")
+    start_p.add_argument(
+        "--sp-dc",
+        dest="sp_dc",
+        default=None,
+        help="Spotify sp_dc cookie value (skips browser login; also reads OPENJAM_SP_DC / SPOTIFY_COOKIE)",
+    )
     start_p.add_argument(
         "--no-tunnel",
         action="store_true",
@@ -280,8 +298,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     start_p.add_argument(
         "--name",
-        default="OpenJam Room",
-        help="Room display name",
+        default=None,
+        help="Room display name (persisted as default in ~/.openjam/settings.json)",
     )
     start_p.add_argument(
         "--debug",
@@ -300,7 +318,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional current host URL (skips broker resolve, useful for local testing)",
     )
+    takeover_p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     takeover_p.add_argument("--port", type=int, default=8000, help="Local port (default: 8000)")
+    takeover_p.add_argument(
+        "--sp-dc",
+        dest="sp_dc",
+        default=None,
+        help="Spotify sp_dc cookie value (skips browser login; also reads OPENJAM_SP_DC / SPOTIFY_COOKIE)",
+    )
     takeover_p.add_argument(
         "--no-tunnel",
         action="store_true",
@@ -358,11 +383,13 @@ def main(argv: list[str] | None = None) -> int:
         try:
             return asyncio.run(
                 _run_start(
+                    host=args.host,
                     port=args.port,
                     no_tunnel=args.no_tunnel,
                     no_spotify=args.no_spotify,
                     broker_url=args.broker,
                     room_name=args.name,
+                    sp_dc=args.sp_dc,
                     debug=debug,
                 )
             )
@@ -375,10 +402,12 @@ def main(argv: list[str] | None = None) -> int:
                     code=args.code,
                     handoff_token=args.handoff,
                     old_tunnel_url=args.from_url,
+                    host=args.host,
                     port=args.port,
                     no_tunnel=args.no_tunnel,
                     no_spotify=args.no_spotify,
                     broker_url=args.broker,
+                    sp_dc=args.sp_dc,
                     debug=debug,
                 )
             )
