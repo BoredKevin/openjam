@@ -27,11 +27,14 @@ const (
 var (
 	tryCloudflareRe   = regexp.MustCompile(`https://[a-z0-9-]+\.trycloudflare\.com`)
 	brokerRetryDelays = []time.Duration{
-		1500 * time.Millisecond,
 		2000 * time.Millisecond,
-		2500 * time.Millisecond,
+		2000 * time.Millisecond,
 		3000 * time.Millisecond,
 		3000 * time.Millisecond,
+		4000 * time.Millisecond,
+		4000 * time.Millisecond,
+		5000 * time.Millisecond,
+		5000 * time.Millisecond,
 	}
 )
 
@@ -164,12 +167,8 @@ func (m *Manager) spawnTunnel(ctx context.Context, timeout time.Duration) (strin
 	}
 
 	localURL := fmt.Sprintf("http://127.0.0.1:%d", m.port)
-	args := []string{"tunnel", "--no-autoupdate"}
-	if cfgPath, err := m.emptyConfigFile(); err == nil {
-		args = append(args, "--config", cfgPath)
-	}
-	args = append(args, "--url", localURL)
-	cmd := exec.Command(binPath, args...)
+	cmd := exec.Command(binPath, "tunnel", "--no-autoupdate", "--url", localURL)
+	cmd.Env = m.isolatedEnv()
 	hideSubprocessWindow(cmd)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -370,20 +369,28 @@ func (m *Manager) Stop(revoke bool) error {
 	return nil
 }
 
-// emptyConfigFile ensures an empty YAML file exists inside configDir so cloudflared
-// never loads an existing ~/.cloudflared/config.yml from another installation.
-func (m *Manager) emptyConfigFile() (string, error) {
-	if m.configDir == "" {
-		return "", errors.New("no configDir set")
-	}
-	if err := os.MkdirAll(m.configDir, 0o700); err != nil {
-		return "", err
-	}
-	p := filepath.Join(m.configDir, "cloudflared-quick.yml")
-	if _, err := os.Stat(p); err != nil {
-		if err := os.WriteFile(p, []byte(""), 0o600); err != nil {
-			return "", err
+// isolatedEnv returns an environment for cloudflared whose HOME/USERPROFILE points
+// inside configDir/cfhome so an existing ~/.cloudflared/config.yml or cert.pem is ignored.
+func (m *Manager) isolatedEnv() []string {
+	cfHome := filepath.Join(m.configDir, "cfhome")
+	_ = os.MkdirAll(cfHome, 0o700)
+	base := os.Environ()
+	out := make([]string, 0, len(base)+4)
+	for _, kv := range base {
+		upper := strings.ToUpper(kv)
+		if strings.HasPrefix(upper, "HOME=") ||
+			strings.HasPrefix(upper, "USERPROFILE=") ||
+			strings.HasPrefix(upper, "TUNNEL_ORIGIN_CERT=") ||
+			strings.HasPrefix(upper, "NO_AUTOUPDATE=") {
+			continue
 		}
+		out = append(out, kv)
 	}
-	return p, nil
+	out = append(out,
+		"HOME="+cfHome,
+		"USERPROFILE="+cfHome,
+		"TUNNEL_ORIGIN_CERT=",
+		"NO_AUTOUPDATE=true",
+	)
+	return out
 }

@@ -12,7 +12,9 @@
       --border: #2a2d34;
       --text: #f3f4f6;
       --muted: #9ca3af;
-      --accent: #34c759;
+      --ok: #34c759;
+      --warn: #f59e0b;
+      --err: #ef4444;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -27,10 +29,13 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 10px;
+      margin-bottom: 6px;
     }
     .room-code { font-size: 18px; font-weight: 700; letter-spacing: 0.08em; }
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); display: inline-block; margin-right: 6px; }
+    .sub { color: var(--muted); font-size: 11px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); display: inline-block; margin-right: 6px; }
+    .dot.ok { background: var(--ok); }
+    .dot.err { background: var(--err); }
     .card {
       background: var(--card);
       border: 1px solid var(--border);
@@ -51,22 +56,46 @@
       cursor: pointer;
     }
     button:hover { background: #2f333b; }
+    button.danger { color: #fca5a5; border-color: #7f1d1d; }
+    input[type="password"], input[type="text"] {
+      width: 100%;
+      background: #111214;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 12px;
+      margin-top: 6px;
+    }
     details summary { cursor: pointer; font-weight: 600; padding: 2px 0; }
-    .row { display: flex; justify-content: space-between; align-items: center; padding: 5px 0; border-top: 1px solid var(--border); }
-    .logs { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); max-height: 120px; overflow: auto; white-space: pre-wrap; }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 5px 0; border-top: 1px solid var(--border); }
+    .row-main { min-width: 0; flex: 1; }
+    .row-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .row-sub { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .logs { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--muted); max-height: 150px; overflow: auto; white-space: pre-wrap; user-select: text; margin-top: 6px; }
     nav { display: flex; gap: 6px; margin-bottom: 8px; }
     nav button.active { background: #303641; border-color: #4b5563; }
     .hidden { display: none; }
+    .err-banner { background: #2a1414; border: 1px solid #7f1d1d; color: #fecaca; border-radius: 8px; padding: 8px; margin-bottom: 8px; font-size: 12px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   </style>
 </head>
 <body>
   <header>
-    <div><span class="dot"></span><span class="room-code" id="code">--- ---</span></div>
+    <div><span class="dot" id="statusDot"></span><span class="room-code" id="code">--- ---</span></div>
     <div>
       <button id="copyBtn">Copy</button>
       <button id="openWebBtn">Open Web</button>
     </div>
   </header>
+  <div class="sub">
+    <span id="statusText">Starting tunnel...</span>
+    <span id="pinText">PIN: ----</span>
+  </div>
+
+  <div id="errBanner" class="err-banner hidden">
+    <span id="errMsg"></span>
+    <button id="retryBtn">Retry</button>
+  </div>
 
   <nav>
     <button id="tabMain" class="active">Player</button>
@@ -76,9 +105,9 @@
   <main id="viewMain">
     <div class="card">
       <div class="np-title" id="npTitle">Nothing playing</div>
-      <div class="np-artist" id="npArtist">Connect a Spotify device</div>
+      <div class="np-artist" id="npArtist">Connect Spotify in Settings</div>
       <div class="controls">
-        <button data-act="prev">Prev</button>
+        <button data-act="previous">Prev</button>
         <button data-act="toggle" id="playBtn">Play</button>
         <button data-act="next">Next</button>
         <input id="vol" type="range" min="0" max="100" value="100" style="flex:1" />
@@ -112,14 +141,15 @@
     <div class="card">
       <details>
         <summary>Spotify Auth</summary>
-        <div class="controls" style="margin-top:6px;">
-          <button id="loginWebview">Login with Spotify</button>
-          <button id="importCookies">Import Browser Cookies</button>
+        <input id="spdcInput" type="password" placeholder="Paste sp_dc cookie..." />
+        <div class="controls">
+          <button id="saveSpdcBtn">Save sp_dc</button>
+          <span id="authStatus" class="row-sub"></span>
         </div>
       </details>
     </div>
     <div class="card">
-      <details>
+      <details id="logsDetails">
         <summary>Logs</summary>
         <div class="logs" id="logsBox"></div>
       </details>
@@ -127,18 +157,155 @@
   </section>
 
   <script>
-    const tabMain = document.getElementById('tabMain');
-    const tabSettings = document.getElementById('tabSettings');
-    const viewMain = document.getElementById('viewMain');
-    const viewSettings = document.getElementById('viewSettings');
-    tabMain.onclick = () => {
-      tabMain.classList.add('active'); tabSettings.classList.remove('active');
-      viewMain.classList.remove('hidden'); viewSettings.classList.add('hidden');
+    const $ = (id) => document.getElementById(id);
+    let lastState = null;
+
+    $('tabMain').onclick = () => {
+      $('tabMain').classList.add('active'); $('tabSettings').classList.remove('active');
+      $('viewMain').classList.remove('hidden'); $('viewSettings').classList.add('hidden');
     };
-    tabSettings.onclick = () => {
-      tabSettings.classList.add('active'); tabMain.classList.remove('active');
-      viewSettings.classList.remove('hidden'); viewMain.classList.add('hidden');
+    $('tabSettings').onclick = () => {
+      $('tabSettings').classList.add('active'); $('tabMain').classList.remove('active');
+      $('viewSettings').classList.remove('hidden'); $('viewMain').classList.add('hidden');
+      refreshLogs();
     };
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        headers: { 'Content-Type': 'application/json' },
+        ...opts,
+      });
+      return res.json().catch(() => ({}));
+    }
+
+    function fmtCode(code) {
+      if (!code || code.length !== 6) return '--- ---';
+      return code.slice(0, 3) + ' ' + code.slice(3);
+    }
+
+    function render(data) {
+      lastState = data;
+      $('code').textContent = fmtCode(data.roomCode);
+      $('pinText').textContent = 'PIN: ' + (data.hostPin || '----');
+
+      const dot = $('statusDot');
+      dot.classList.remove('ok', 'err');
+      if (data.tunnelStatus === 'connected') {
+        dot.classList.add('ok');
+        $('statusText').textContent = 'Online';
+        $('errBanner').classList.add('hidden');
+      } else if (data.tunnelStatus === 'error') {
+        dot.classList.add('err');
+        $('statusText').textContent = 'Tunnel error (local still active)';
+        $('errMsg').textContent = data.tunnelError || 'Tunnel failed';
+        $('errBanner').classList.remove('hidden');
+      } else {
+        $('statusText').textContent = data.tunnelMessage || 'Connecting tunnel...';
+        $('errBanner').classList.add('hidden');
+      }
+
+      const np = data.snapshot?.nowPlaying || {};
+      $('npTitle').textContent = np.title || 'Nothing playing';
+      $('npArtist').textContent = np.artist || (data.spotifyConnected ? 'Ready' : 'Connect Spotify in Settings');
+      $('playBtn').textContent = np.isPlaying ? 'Pause' : 'Play';
+      if (typeof np.volumePercent === 'number') $('vol').value = np.volumePercent;
+
+      const items = data.snapshot?.queue?.items || [];
+      $('qCount').textContent = items.length;
+      $('queueList').innerHTML = items.length === 0
+        ? '<div class="row-sub">Queue is empty</div>'
+        : items.map((it) => `
+          <div class="row">
+            <div class="row-main">
+              <div class="row-title">${escapeHTML(it.title)}</div>
+              <div class="row-sub">${escapeHTML(it.artist)}${it.status === 'locked' ? ' · Locked' : ''}</div>
+            </div>
+          </div>`).join('');
+
+      const perms = data.snapshot?.permissions || {};
+      $('permQueue').checked = !!perms.allowGuestQueue;
+      $('permApprove').checked = !!perms.requireApproval;
+      $('permExplicit').checked = !!perms.blockExplicit;
+      $('permVol').checked = !!perms.allowGuestVolume;
+
+      const members = data.snapshot?.members || [];
+      $('mCount').textContent = members.length;
+      $('memberList').innerHTML = members.length === 0
+        ? '<div class="row-sub">No guests connected</div>'
+        : members.map((m) => `
+          <div class="row">
+            <div class="row-main">
+              <div class="row-title">${escapeHTML(m.displayName)} <span class="row-sub">(${escapeHTML(m.role)})</span></div>
+            </div>
+            ${m.role !== 'host' ? `
+              <button onclick="memberAct('${m.memberId}','${m.isMuted ? 'unmute' : 'mute'}')">${m.isMuted ? 'Unmute' : 'Mute'}</button>
+              <button class="danger" onclick="memberAct('${m.memberId}','kick')">Kick</button>
+              <button class="danger" onclick="memberAct('${m.memberId}','ban')">Ban</button>
+            ` : ''}
+          </div>`).join('');
+    }
+
+    function escapeHTML(s) {
+      return String(s || '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    window.memberAct = async (id, action) => {
+      await api('/_desktop/members/' + encodeURIComponent(id), { method: 'POST', body: JSON.stringify({ action }) });
+      refresh();
+    };
+
+    $('copyBtn').onclick = () => {
+      if (lastState?.roomCode) navigator.clipboard?.writeText(lastState.roomCode);
+    };
+    $('openWebBtn').onclick = () => api('/_desktop/open-web', { method: 'POST' });
+    $('retryBtn').onclick = () => api('/_desktop/retry-tunnel', { method: 'POST' }).then(refresh);
+
+    document.querySelectorAll('[data-act]').forEach((btn) => {
+      btn.onclick = () => {
+        let act = btn.dataset.act;
+        if (act === 'toggle') act = lastState?.snapshot?.nowPlaying?.isPlaying ? 'pause' : 'play';
+        api('/_desktop/playback', { method: 'POST', body: JSON.stringify({ action: act }) }).then(refresh);
+      };
+    });
+    $('vol').onchange = (e) => {
+      api('/_desktop/playback', { method: 'POST', body: JSON.stringify({ action: 'volume', value: Number(e.target.value) }) });
+    };
+
+    const syncPerms = () => api('/_desktop/permissions', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        allowGuestQueue: $('permQueue').checked,
+        requireApproval: $('permApprove').checked,
+        blockExplicit: $('permExplicit').checked,
+        allowGuestVolume: $('permVol').checked,
+      }),
+    }).then(refresh);
+    ['permQueue', 'permApprove', 'permExplicit', 'permVol'].forEach((id) => { $(id).onchange = syncPerms; });
+
+    $('saveSpdcBtn').onclick = async () => {
+      const val = $('spdcInput').value.trim();
+      if (!val) return;
+      const res = await api('/_desktop/auth/paste', { method: 'POST', body: JSON.stringify({ spDc: val }) });
+      $('authStatus').textContent = res.ok ? 'Saved to ~/.openjam/cookies.json' : (res.error || 'Failed');
+      $('spdcInput').value = '';
+    };
+
+    async function refreshLogs() {
+      const res = await api('/_desktop/logs');
+      if (Array.isArray(res.entries)) {
+        $('logsBox').textContent = res.entries.map((e) => `[${e.level}] ${e.message}`).join('\n');
+      }
+    }
+    $('logsDetails').ontoggle = () => { if ($('logsDetails').open) refreshLogs(); };
+
+    async function refresh() {
+      const data = await api('/_desktop/status');
+      render(data);
+      if ($('logsDetails').open) refreshLogs();
+    }
+
+    refresh();
+    setInterval(refresh, 1500);
   </script>
 </body>
 </html>

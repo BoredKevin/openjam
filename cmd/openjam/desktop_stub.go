@@ -1,6 +1,8 @@
+//go:build !windows
+
 package main
 
-// runDesktopOrCLI is overridden by the desktop build tag to launch Wails v3.
+// runDesktopOrCLI falls back to CLI start on non-Windows builds.
 func runDesktopOrCLI() int {
 	return runStart(nil)
 }
