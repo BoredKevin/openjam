@@ -159,6 +159,9 @@ func (m *Manager) acquireTunnelURL(ctx context.Context) (string, error) {
 }
 
 func (m *Manager) spawnTunnel(ctx context.Context, timeout time.Duration) (string, error) {
+	// Ensure no stale cloudflared process from an earlier attempt is still running.
+	_ = m.Stop(false)
+
 	binPath, err := EnsureBinary(ctx, m.configDir, func(msg string) {
 		m.logger.Info(msg)
 	})
@@ -167,9 +170,14 @@ func (m *Manager) spawnTunnel(ctx context.Context, timeout time.Duration) (strin
 	}
 
 	localURL := fmt.Sprintf("http://127.0.0.1:%d", m.port)
-	cmd := exec.Command(binPath, "tunnel", "--no-autoupdate", "--url", localURL)
-	cmd.Env = m.isolatedEnv()
+	args := []string{"tunnel"}
+	if cfgPath, err := m.quickConfigFile(); err == nil {
+		args = append(args, "--config", cfgPath)
+	}
+	args = append(args, "--no-autoupdate", "--protocol", "http2", "--url", localURL)
+	cmd := exec.Command(binPath, args...)
 	hideSubprocessWindow(cmd)
+
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		return "", err
@@ -188,10 +196,31 @@ func (m *Manager) spawnTunnel(ctx context.Context, timeout time.Duration) (strin
 
 	urlCh := make(chan string, 1)
 	connCh := make(chan struct{}, 1)
+	exitCh := make(chan error, 1)
+
+	var tailMu sync.Mutex
+	var lastLines []string
+	recordLine := func(line string) {
+		tailMu.Lock()
+		lastLines = append(lastLines, line)
+		if len(lastLines) > 5 {
+			lastLines = lastLines[len(lastLines)-5:]
+		}
+		tailMu.Unlock()
+	}
+
 	scan := func(r io.Reader) {
 		sc := bufio.NewScanner(r)
+		sc.Buffer(make([]byte, 0, 64*1024), 256*1024)
 		for sc.Scan() {
-			line := sc.Text()
+			line := strings.TrimSpace(sc.Text())
+			if line == "" {
+				continue
+			}
+			recordLine(line)
+			if strings.Contains(line, "ERR ") || strings.Contains(line, "failed") || strings.Contains(line, "trycloudflare.com") {
+				m.logger.Info("[cloudflared] " + line)
+			}
 			if match := tryCloudflareRe.FindString(line); match != "" {
 				select {
 				case urlCh <- match:
@@ -206,8 +235,14 @@ func (m *Manager) spawnTunnel(ctx context.Context, timeout time.Duration) (strin
 			}
 		}
 	}
-	go scan(stderr)
-	go scan(stdout)
+	var scanWG sync.WaitGroup
+	scanWG.Add(2)
+	go func() { defer scanWG.Done(); scan(stderr) }()
+	go func() { defer scanWG.Done(); scan(stdout) }()
+	go func() {
+		scanWG.Wait()
+		exitCh <- cmd.Wait()
+	}()
 
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -215,8 +250,22 @@ func (m *Manager) spawnTunnel(ctx context.Context, timeout time.Duration) (strin
 	var tunnelURL string
 	select {
 	case tunnelURL = <-urlCh:
+	case exitErr := <-exitCh:
+		tailMu.Lock()
+		detail := strings.Join(lastLines, " | ")
+		tailMu.Unlock()
+		if detail != "" {
+			return "", fmt.Errorf("cloudflared exited early (%v): %s", exitErr, detail)
+		}
+		return "", fmt.Errorf("cloudflared exited early: %v", exitErr)
 	case <-waitCtx.Done():
 		_ = m.Stop(false)
+		tailMu.Lock()
+		detail := strings.Join(lastLines, " | ")
+		tailMu.Unlock()
+		if detail != "" {
+			return "", fmt.Errorf("timed out waiting for cloudflared tunnel URL (last output: %s)", detail)
+		}
 		return "", fmt.Errorf("timed out waiting for cloudflared tunnel URL")
 	}
 
@@ -369,28 +418,18 @@ func (m *Manager) Stop(revoke bool) error {
 	return nil
 }
 
-// isolatedEnv returns an environment for cloudflared whose HOME/USERPROFILE points
-// inside configDir/cfhome so an existing ~/.cloudflared/config.yml or cert.pem is ignored.
-func (m *Manager) isolatedEnv() []string {
-	cfHome := filepath.Join(m.configDir, "cfhome")
-	_ = os.MkdirAll(cfHome, 0o700)
-	base := os.Environ()
-	out := make([]string, 0, len(base)+4)
-	for _, kv := range base {
-		upper := strings.ToUpper(kv)
-		if strings.HasPrefix(upper, "HOME=") ||
-			strings.HasPrefix(upper, "USERPROFILE=") ||
-			strings.HasPrefix(upper, "TUNNEL_ORIGIN_CERT=") ||
-			strings.HasPrefix(upper, "NO_AUTOUPDATE=") {
-			continue
-		}
-		out = append(out, kv)
+// quickConfigFile writes a minimal valid YAML file inside configDir so cloudflared
+// never reads an existing ~/.cloudflared/config.yml from another installation.
+func (m *Manager) quickConfigFile() (string, error) {
+	if m.configDir == "" {
+		return "", errors.New("no configDir set")
 	}
-	out = append(out,
-		"HOME="+cfHome,
-		"USERPROFILE="+cfHome,
-		"TUNNEL_ORIGIN_CERT=",
-		"NO_AUTOUPDATE=true",
-	)
-	return out
+	if err := os.MkdirAll(m.configDir, 0o700); err != nil {
+		return "", err
+	}
+	p := filepath.Join(m.configDir, "cloudflared-quick.yml")
+	if err := os.WriteFile(p, []byte("no-autoupdate: true\n"), 0o600); err != nil {
+		return "", err
+	}
+	return p, nil
 }
