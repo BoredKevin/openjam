@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenJam Host</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #111214;
+      --card: #1a1c20;
+      --border: #2a2d34;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #34c759;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+      padding: 12px;
+      user-select: none;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+    .room-code { font-size: 18px; font-weight: 700; letter-spacing: 0.08em; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); display: inline-block; margin-right: 6px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      margin-bottom: 8px;
+    }
+    .np-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .np-artist { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+    .controls { display: flex; gap: 6px; align-items: center; margin-top: 8px; }
+    button {
+      background: #25282e;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover { background: #2f333b; }
+    details summary { cursor: pointer; font-weight: 600; padding: 2px 0; }
+    .row { display: flex; justify-content: space-between; align-items: center; padding: 5px 0; border-top: 1px solid var(--border); }
+    .logs { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); max-height: 120px; overflow: auto; white-space: pre-wrap; }
+    nav { display: flex; gap: 6px; margin-bottom: 8px; }
+    nav button.active { background: #303641; border-color: #4b5563; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <div><span class="dot"></span><span class="room-code" id="code">--- ---</span></div>
+    <div>
+      <button id="copyBtn">Copy</button>
+      <button id="openWebBtn">Open Web</button>
+    </div>
+  </header>
+
+  <nav>
+    <button id="tabMain" class="active">Player</button>
+    <button id="tabSettings">Settings</button>
+  </nav>
+
+  <main id="viewMain">
+    <div class="card">
+      <div class="np-title" id="npTitle">Nothing playing</div>
+      <div class="np-artist" id="npArtist">Connect a Spotify device</div>
+      <div class="controls">
+        <button data-act="prev">Prev</button>
+        <button data-act="toggle" id="playBtn">Play</button>
+        <button data-act="next">Next</button>
+        <input id="vol" type="range" min="0" max="100" value="100" style="flex:1" />
+      </div>
+    </div>
+
+    <div class="card">
+      <details>
+        <summary>Queue (<span id="qCount">0</span>)</summary>
+        <div id="queueList" style="margin-top:6px;"></div>
+      </details>
+    </div>
+  </main>
+
+  <section id="viewSettings" class="hidden">
+    <div class="card">
+      <details open>
+        <summary>Room Settings</summary>
+        <div class="row"><span>Allow guest queue</span><input type="checkbox" id="permQueue" /></div>
+        <div class="row"><span>Require approval</span><input type="checkbox" id="permApprove" /></div>
+        <div class="row"><span>Block explicit</span><input type="checkbox" id="permExplicit" /></div>
+        <div class="row"><span>Allow guest volume</span><input type="checkbox" id="permVol" /></div>
+      </details>
+    </div>
+    <div class="card">
+      <details>
+        <summary>Members (<span id="mCount">0</span>)</summary>
+        <div id="memberList" style="margin-top:6px;"></div>
+      </details>
+    </div>
+    <div class="card">
+      <details>
+        <summary>Spotify Auth</summary>
+        <div class="controls" style="margin-top:6px;">
+          <button id="loginWebview">Login with Spotify</button>
+          <button id="importCookies">Import Browser Cookies</button>
+        </div>
+      </details>
+    </div>
+    <div class="card">
+      <details>
+        <summary>Logs</summary>
+        <div class="logs" id="logsBox"></div>
+      </details>
+    </div>
+  </section>
+
+  <script>
+    const tabMain = document.getElementById('tabMain');
+    const tabSettings = document.getElementById('tabSettings');
+    const viewMain = document.getElementById('viewMain');
+    const viewSettings = document.getElementById('viewSettings');
+    tabMain.onclick = () => {
+      tabMain.classList.add('active'); tabSettings.classList.remove('active');
+      viewMain.classList.remove('hidden'); viewSettings.classList.add('hidden');
+    };
+    tabSettings.onclick = () => {
+      tabSettings.classList.add('active'); tabMain.classList.remove('active');
+      viewSettings.classList.remove('hidden'); viewMain.classList.add('hidden');
+    };
+  </script>
+</body>
+</html>
