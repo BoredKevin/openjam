@@ -37,11 +37,11 @@ jobs:
           - goos: darwin
             goarch: arm64
             ldflags: "-s -w"
-            artifact: openjam-darwin-arm64
+            artifact: openjam-macos-arm64-apple-silicon
           - goos: darwin
             goarch: amd64
             ldflags: "-s -w"
-            artifact: openjam-darwin-amd64
+            artifact: openjam-macos-amd64
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
