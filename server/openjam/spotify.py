@@ -692,7 +692,37 @@ class SpotifyService:
             await self.player.next()
             self.schedule_post_action_resync((0.6, 1.8, 3.5))
         elif action == "prev":
-            await self.player.previous()
+            prev_item = self.state.peek_previous_requested()
+            if prev_item is not None:
+                locked = self.state.locked_item()
+                if locked is not None:
+                    with contextlib.suppress(Exception):
+                        await self.remove_from_queue(locked.trackUri, uid=locked.connectUid)
+
+                played_directly = False
+                if not self.state.nowPlaying.trackUri:
+                    play_fn = getattr(self.player, "play", None)
+                    if callable(play_fn):
+                        try:
+                            await play_fn(prev_item.trackUri)
+                            played_directly = True
+                        except Exception as play_exc:
+                            logger.debug(
+                                "Direct play on idle rewind failed (%s); falling back to add_to_queue + next",
+                                play_exc,
+                            )
+                if not played_directly:
+                    await self.player.add_to_queue(prev_item.trackUri)
+                    await self.player.next()
+
+                rewound = self.state.rewind_to_previous_requested()
+                if rewound is not None:
+                    if self.on_track_prefetch is not None:
+                        self.on_track_prefetch(rewound)
+                    if self.on_queue_change is not None:
+                        await self.on_queue_change()
+            else:
+                await self.player.previous()
             self.schedule_post_action_resync((0.6, 1.8, 3.5))
         elif action == "seek":
             if value is None:

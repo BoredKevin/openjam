@@ -188,9 +188,7 @@ export const AmbientBackdrop = memo(function AmbientBackdrop({
   ]);
   const [activeSlot, setActiveSlot] = useState<0 | 1>(0);
 
-  // Double-buffered album art wash so track switches dissolve smoothly with zero flash
-  const [shownArtUrl, setShownArtUrl] = useState<string | null>(albumArtUrl);
-  const [prevArtUrl, setPrevArtUrl] = useState<string | null>(null);
+  // Single active album art layer so the old artwork is completely removed on track change
   const [incomingLoaded, setIncomingLoaded] = useState(true);
 
   useEffect(() => {
@@ -233,11 +231,8 @@ export const AmbientBackdrop = memo(function AmbientBackdrop({
   }, [active, albumArtUrl, seed]);
 
   useEffect(() => {
-    if (albumArtUrl === shownArtUrl) return;
-    setPrevArtUrl(shownArtUrl);
-    setShownArtUrl(albumArtUrl);
     setIncomingLoaded(!albumArtUrl);
-  }, [albumArtUrl, shownArtUrl]);
+  }, [albumArtUrl]);
 
   const currentPalette = paletteSlots[activeSlot];
 
@@ -253,25 +248,15 @@ export const AmbientBackdrop = memo(function AmbientBackdrop({
           active ? "opacity-100" : "opacity-0"
         }`}
       >
-        {/* Previous blurred album art held underneath during crossfade */}
-        {prevArtUrl && prevArtUrl !== shownArtUrl && (
+        {/* Current blurred album art (old art is immediately removed when track changes) */}
+        {albumArtUrl && (
           <img
-            src={prevArtUrl}
-            alt=""
-            decoding="async"
-            className="absolute inset-0 h-full w-full scale-125 transform-gpu object-cover opacity-90 blur-[72px] saturate-[1.85] brightness-[0.62]"
-          />
-        )}
-
-        {/* Current blurred album art fading in smoothly */}
-        {shownArtUrl && (
-          <img
-            key={shownArtUrl}
-            src={shownArtUrl}
+            key={albumArtUrl}
+            src={albumArtUrl}
             alt=""
             decoding="async"
             onLoad={() => setIncomingLoaded(true)}
-            className={`absolute inset-0 h-full w-full scale-125 transform-gpu object-cover blur-[72px] saturate-[1.85] brightness-[0.62] transition-opacity duration-1000 ease-in-out ${
+            className={`absolute inset-0 h-full w-full scale-125 transform-gpu object-cover blur-[72px] saturate-[1.85] brightness-[0.62] transition-opacity duration-700 ease-in-out ${
               incomingLoaded ? "opacity-90" : "opacity-0"
             }`}
           />
@@ -292,7 +277,7 @@ export const AmbientBackdrop = memo(function AmbientBackdrop({
         />
 
         {/* Rotated / Landscape soft gradient bleed to the album cover on the left side */}
-        {landscapeArtBleed && (prevArtUrl || shownArtUrl) && (
+        {landscapeArtBleed && albumArtUrl && (
           <div
             className="absolute inset-y-0 left-0 w-[56%]"
             style={{
@@ -302,25 +287,15 @@ export const AmbientBackdrop = memo(function AmbientBackdrop({
                 "linear-gradient(to right, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0.72) 48%, rgba(0,0,0,0.22) 78%, transparent 100%)",
             }}
           >
-            {prevArtUrl && prevArtUrl !== shownArtUrl && (
-              <img
-                src={prevArtUrl}
-                alt=""
-                decoding="async"
-                className="absolute inset-0 h-full w-full scale-105 object-cover opacity-55 blur-[2px] saturate-125"
-              />
-            )}
-            {shownArtUrl && (
-              <img
-                key={`bleed-${shownArtUrl}`}
-                src={shownArtUrl}
-                alt=""
-                decoding="async"
-                className={`absolute inset-0 h-full w-full scale-105 object-cover blur-[2px] saturate-125 transition-opacity duration-1000 ease-in-out ${
-                  incomingLoaded ? "opacity-55" : "opacity-0"
-                }`}
-              />
-            )}
+            <img
+              key={`bleed-${albumArtUrl}`}
+              src={albumArtUrl}
+              alt=""
+              decoding="async"
+              className={`absolute inset-0 h-full w-full scale-110 transform-gpu object-cover blur-[24px] saturate-125 transition-opacity duration-700 ease-in-out ${
+                incomingLoaded ? "opacity-55" : "opacity-0"
+              }`}
+            />
             <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/25 to-black/35" />
           </div>
         )}

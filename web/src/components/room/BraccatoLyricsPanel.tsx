@@ -105,6 +105,7 @@ blyrics-line-scroll-timing-function = cubic-bezier(0.22, 1, 0.36, 1);
   scrollbar-width: none;
 }
 .blyrics-container::-webkit-scrollbar {
+  display: none;
   width: 0px;
   height: 0px;
 }
@@ -139,15 +140,29 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
 
   const userScrollActiveUntilRef = useRef<number>(0);
 
-  const markScrolling = () => {
-    userScrollActiveUntilRef.current = Date.now() + 1000;
+  const clearScrolling = () => {
+    userScrollActiveUntilRef.current = 0;
+    if (scrollIdleTimerRef.current !== null) {
+      window.clearTimeout(scrollIdleTimerRef.current);
+      scrollIdleTimerRef.current = null;
+    }
+    setIsScrolling(false);
+  };
+
+  const showScrollingIndicator = () => {
     setIsScrolling(true);
     if (scrollIdleTimerRef.current !== null) {
       window.clearTimeout(scrollIdleTimerRef.current);
     }
     scrollIdleTimerRef.current = window.setTimeout(() => {
+      scrollIdleTimerRef.current = null;
       setIsScrolling(false);
-    }, 800);
+    }, 550);
+  };
+
+  const markScrolling = () => {
+    userScrollActiveUntilRef.current = Date.now() + 650;
+    showScrollingIndicator();
   };
 
   useEffect(() => {
@@ -205,6 +220,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
     if (parsedLyrics !== prevLyricsRef.current) {
       prevLyricsRef.current = parsedLyrics;
       setAutoscrollPaused(false);
+      clearScrolling();
       el.lyrics = parsedLyrics;
       if (parsedLyrics && parsedLyrics.length > 0) {
         const snapToLive = () => {
@@ -344,10 +360,10 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
     };
 
     const handleScrollEvent = () => {
-      // Only extend scrollbar visibility during a user-initiated scroll gesture,
-      // ignoring Braccato's programmatic autoscroll ticks.
+      // Only show scrollbar during an active user-initiated scroll gesture without
+      // extending the user-scroll window on Braccato's programmatic autoscroll ticks.
       if (Date.now() <= userScrollActiveUntilRef.current) {
-        markScrolling();
+        showScrollingIndicator();
       }
     };
 
@@ -368,6 +384,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
   const handleResumeAutoscroll = () => {
     const el = lyricsElementRef.current;
     setAutoscrollPaused(false);
+    clearScrolling();
     if (!el) return;
     if (typeof el.renderer?.resumeAutoscroll === "function") {
       el.renderer.resumeAutoscroll();

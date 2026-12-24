@@ -190,3 +190,107 @@ async def test_jit_idle_prefers_play_and_recovers_stale_lock() -> None:
     await svc._process_player_state(pstate_other, now_ms=70_000)
     assert q1.status == "queued"
     assert q1.dispatchedAt is None
+
+
+@pytest.mark.asyncio
+async def test_prev_rewinds_chronologically_through_requested_songs() -> None:
+    state = RoomState(room_name="Rewind Room")
+    queue_notifications = 0
+
+    async def _on_q() -> None:
+        nonlocal queue_notifications
+        queue_notifications += 1
+
+    svc = SpotifyService(state, on_queue_change=_on_q)
+    svc.client = MagicMock()
+    svc.player = MagicMock()
+    svc.player.devices = []
+    svc.player.add_to_queue = AsyncMock()
+    svc.player.remove_from_queue = AsyncMock()
+    svc.player.next = AsyncMock()
+    svc.player.previous = AsyncMock()
+
+    guest, _ = state.join_guest("Alice")
+    q1 = state.add_to_queue(
+        guest,
+        track_uri="spotify:track:req1",
+        title="Song 1",
+        artist="Artist 1",
+        album_art_url="",
+        duration_ms=180_000,
+        is_explicit=False,
+    )
+    q2 = state.add_to_queue(
+        guest,
+        track_uri="spotify:track:req2",
+        title="Song 2",
+        artist="Artist 2",
+        album_art_url="",
+        duration_ms=180_000,
+        is_explicit=False,
+    )
+    q3 = state.add_to_queue(
+        guest,
+        track_uri="spotify:track:req3",
+        title="Song 3",
+        artist="Artist 3",
+        album_art_url="",
+        duration_ms=180_000,
+        is_explicit=False,
+    )
+
+    # Play through Song 1 -> Song 2 -> Song 3
+    for idx, (uri, title, now_ms) in enumerate(
+        [
+            ("spotify:track:req1", "Song 1", 10_000),
+            ("spotify:track:req2", "Song 2", 200_000),
+            ("spotify:track:req3", "Song 3", 400_000),
+        ]
+    ):
+        pstate = SimpleNamespace(
+            track=SimpleNamespace(uri=uri, name=title, artist=f"Artist {idx + 1}", image_url=""),
+            duration_ms=180_000,
+            position_ms=5_000,
+            is_playing=True,
+            next_tracks=(),
+        )
+        await svc._process_player_state(pstate, now_ms=now_ms)
+
+    assert state.queue == []
+    assert state.currentRequestedItem is not None and state.currentRequestedItem.id == q3.id
+    assert [i.id for i in state.requestHistory] == [q1.id, q2.id]
+
+    # First Previous click: queues Song 2 + calls next(), re-queues Song 3 at head of queue.
+    await svc.playback_action("prev")
+    svc.player.previous.assert_not_awaited()
+    svc.player.add_to_queue.assert_awaited_with("spotify:track:req2")
+    svc.player.next.assert_awaited_once()
+    assert state.currentRequestedItem is not None and state.currentRequestedItem.id == q2.id
+    assert [i.id for i in state.requestHistory] == [q1.id]
+    assert [i.id for i in state.queue] == [q3.id]
+
+    # Dealer confirms Song 2 started: should NOT duplicate history or pop Song 3.
+    await svc._process_player_state(
+        SimpleNamespace(
+            track=SimpleNamespace(uri="spotify:track:req2", name="Song 2", artist="Artist 2", image_url=""),
+            duration_ms=180_000,
+            position_ms=1_000,
+            is_playing=True,
+            next_tracks=(),
+        ),
+        now_ms=410_000,
+    )
+    assert [i.id for i in state.requestHistory] == [q1.id]
+    assert [i.id for i in state.queue] == [q3.id]
+
+    # Second Previous click: queues Song 1 + calls next(), re-queues Song 2 ahead of Song 3.
+    await svc.playback_action("prev")
+    svc.player.previous.assert_not_awaited()
+    assert svc.player.add_to_queue.await_args_list[-1].args == ("spotify:track:req1",)
+    assert state.currentRequestedItem is not None and state.currentRequestedItem.id == q1.id
+    assert state.requestHistory == []
+    assert [i.id for i in state.queue] == [q2.id, q3.id]
+
+    # Third Previous click with empty request history falls back to Spotify previous().
+    await svc.playback_action("prev")
+    svc.player.previous.assert_awaited_once()

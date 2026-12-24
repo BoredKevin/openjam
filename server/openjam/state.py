@@ -41,6 +41,7 @@ DEFAULT_BANS_PATH = get_config_dir() / "bans.json"
 DEFAULT_SETTINGS_PATH = get_config_dir() / "settings.json"
 GLOBAL_LYRICS_OFFSET_MIN_MS = -5000
 GLOBAL_LYRICS_OFFSET_MAX_MS = 5000
+MAX_REQUEST_HISTORY = 100
 
 
 def _generate_pin() -> str:
@@ -433,6 +434,8 @@ class RoomState:
         self.members: dict[str, Member] = {}
         self.queue: list[QueueItem] = []
         self.queueRevision: int = 0
+        self.requestHistory: list[QueueItem] = []
+        self.currentRequestedItem: QueueItem | None = None
         self.autoplayPreview: list[dict[str, Any]] = []
         self.handoff: HandoffSession | None = None
         self._pinFailures: dict[str, tuple[int, float]] = {}
@@ -1022,23 +1025,97 @@ class RoomState:
         self._bump_queue_revision()
         return True, None
 
+    def _clone_as_queued(self, item: QueueItem) -> QueueItem:
+        return QueueItem(
+            id=item.id,
+            trackUri=item.trackUri,
+            title=item.title,
+            artist=item.artist,
+            albumArtUrl=item.albumArtUrl,
+            durationMs=item.durationMs,
+            isExplicit=item.isExplicit,
+            addedBy=item.addedBy,
+            status="queued",
+            skipVotes=[],
+            source=item.source,
+            provider=item.provider,
+            connectUid=None,
+            addedAt=item.addedAt,
+            approvedBy=item.approvedBy,
+            updatedBy=item.updatedBy,
+            dispatchedAt=None,
+        )
+
+    def _push_request_history(self, item: QueueItem) -> None:
+        """Record a played OpenJam request in chronological history (newest last)."""
+        self.requestHistory.append(self._clone_as_queued(item))
+        if len(self.requestHistory) > MAX_REQUEST_HISTORY:
+            self.requestHistory = self.requestHistory[-MAX_REQUEST_HISTORY:]
+
+    def peek_previous_requested(self) -> QueueItem | None:
+        """Return the most recently played requested track without mutating history."""
+        return self.requestHistory[-1] if self.requestHistory else None
+
+    def rewind_to_previous_requested(self) -> QueueItem | None:
+        """Pop the last requested track to play next and re-queue the current requested track."""
+        if not self.requestHistory:
+            return None
+
+        prev_item = self.requestHistory.pop()
+
+        # Unlock any JIT-locked item back to queued so it stays behind the re-queued current track.
+        for item in self.queue:
+            if item.status == "locked":
+                item.status = "queued"
+                item.dispatchedAt = None
+                item.connectUid = None
+
+        if self.currentRequestedItem is not None:
+            requeued_current = self._clone_as_queued(self.currentRequestedItem)
+            queued = [i for i in self.queue if i.status == "queued"]
+            pending = [i for i in self.queue if i.status == "pending_approval"]
+            self.queue = [requeued_current] + queued + pending
+        else:
+            self._normalize_queue_order()
+
+        self.currentRequestedItem = prev_item
+        self._bump_queue_revision()
+        return prev_item
+
     def mark_track_started(self, track_uri: str | None) -> bool:
         """Pop the locked item (or head queued item) when playback advances to track_uri."""
         if not track_uri:
+            if self.currentRequestedItem is not None:
+                self._push_request_history(self.currentRequestedItem)
+                self.currentRequestedItem = None
             return False
+
         for idx, item in enumerate(self.queue):
             if item.status == "locked" and item.trackUri == track_uri:
-                self.queue.pop(idx)
+                started = self.queue.pop(idx)
+                if self.currentRequestedItem is not None and self.currentRequestedItem.id != started.id:
+                    self._push_request_history(self.currentRequestedItem)
+                self.currentRequestedItem = started
                 self._bump_queue_revision()
                 return True
+
         # Also pop head queued item if host manually skipped straight into it.
         for idx, item in enumerate(self.queue):
             if item.status == "queued":
                 if item.trackUri == track_uri:
-                    self.queue.pop(idx)
+                    started = self.queue.pop(idx)
+                    if self.currentRequestedItem is not None and self.currentRequestedItem.id != started.id:
+                        self._push_request_history(self.currentRequestedItem)
+                    self.currentRequestedItem = started
                     self._bump_queue_revision()
                     return True
                 break
+
+        # Non-queue track started: preserve currentRequestedItem if this is the rewound track,
+        # otherwise archive the finished requested track into chronological history.
+        if self.currentRequestedItem is not None and self.currentRequestedItem.trackUri != track_uri:
+            self._push_request_history(self.currentRequestedItem)
+            self.currentRequestedItem = None
         return False
 
     def sync_autoplay_preview(self, entries: list[dict[str, Any]]) -> bool:
@@ -1150,6 +1227,10 @@ class RoomState:
             "bans": [b.to_storage_dict() for b in self.bans.values()],
             "queue": [i.to_dict() for i in self.queue],
             "queueRevision": self.queueRevision,
+            "requestHistory": [i.to_dict() for i in self.requestHistory],
+            "currentRequestedItem": (
+                self.currentRequestedItem.to_dict() if self.currentRequestedItem is not None else None
+            ),
             "nowPlaying": self.nowPlaying.to_dict(),
             "autoplayPreview": list(self.autoplayPreview),
         }
@@ -1204,6 +1285,14 @@ class RoomState:
                 state.queue.append(item)
         state._normalize_queue_order()
         state.queueRevision = int(bundle.get("queueRevision") or 0)
+        state.requestHistory = [
+            QueueItem.from_dict(raw_hist)
+            for raw_hist in (bundle.get("requestHistory") or [])
+            if isinstance(raw_hist, dict) and raw_hist.get("id") and raw_hist.get("trackUri")
+        ][-MAX_REQUEST_HISTORY:]
+        raw_cur = bundle.get("currentRequestedItem")
+        if isinstance(raw_cur, dict) and raw_cur.get("id") and raw_cur.get("trackUri"):
+            state.currentRequestedItem = QueueItem.from_dict(raw_cur)
         if isinstance(bundle.get("nowPlaying"), dict):
             state.nowPlaying = NowPlaying.from_dict(bundle["nowPlaying"])
         state.autoplayPreview = list(bundle.get("autoplayPreview") or [])
