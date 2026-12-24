@@ -59,13 +59,6 @@ function sameSkipVotes(a: string[], b: string[]): boolean {
   return true;
 }
 
-function normalizeQueueSegments(items: QueueItem[]): QueueItem[] {
-  const locked = items.filter((i) => i.status === "locked" || i.status === "dispatched");
-  const queued = items.filter((i) => i.status === "queued");
-  const pending = items.filter((i) => i.status === "pending_approval");
-  return [...locked, ...queued, ...pending];
-}
-
 const LYRICS_OFFSET_STORAGE_KEY = "openjam_lyrics_offset_ms";
 const LYRICS_OFFSET_MIN_MS = -5000;
 const LYRICS_OFFSET_MAX_MS = 5000;
