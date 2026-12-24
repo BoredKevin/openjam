@@ -30,6 +30,7 @@ DRIFT_BROADCAST_THRESHOLD_MS = 350
 MIN_HTTP_REFRESH_GAP_SEC = 0.5
 POST_ACTION_RESYNC_DELAYS_SEC = (0.7, 2.2)
 TRACK_CHANGE_RESYNC_DELAYS_SEC = (1.0, 2.8)
+PREV_DOUBLE_CLICK_WINDOW_SEC = 4.0
 
 
 def _extract_attr(obj: Any, *keys: str, default: Any = None) -> Any:
@@ -237,6 +238,7 @@ class SpotifyService:
         self._last_refresh_at: float = 0.0
         self._refresh_backoff: float = FALLBACK_REFRESH_INTERVAL_SEC
         self._rate_limited_until: float = 0.0
+        self._last_prev_click_at: float = 0.0
 
     async def _open_with_sp_dc(self, saved: SavedSession, cookie: str) -> AsyncClient:
         """Authenticate using sp_dc and persist it to ~/.openjam/session.json (plus keyring when available)."""
@@ -687,43 +689,62 @@ class SpotifyService:
             self.state.nowPlaying.isPlaying = False
             self.schedule_post_action_resync((0.7,))
         elif action == "next":
+            self._last_prev_click_at = 0.0
             # Ensure OpenJam's next track is dispatched JIT before skipping.
             await self.maybe_dispatch_next(force=True)
             await self.player.next()
             self.schedule_post_action_resync((0.6, 1.8, 3.5))
         elif action == "prev":
-            prev_item = self.state.peek_previous_requested()
-            if prev_item is not None:
-                locked = self.state.locked_item()
-                if locked is not None:
-                    with contextlib.suppress(Exception):
-                        await self.remove_from_queue(locked.trackUri, uid=locked.connectUid)
+            now_mono = time.monotonic()
+            has_active_track = bool(self.state.nowPlaying.trackUri)
+            is_second_prev_click = (
+                self._last_prev_click_at > 0.0
+                and (now_mono - self._last_prev_click_at) <= PREV_DOUBLE_CLICK_WINDOW_SEC
+            )
 
-                played_directly = False
-                if not self.state.nowPlaying.trackUri:
-                    play_fn = getattr(self.player, "play", None)
-                    if callable(play_fn):
-                        try:
-                            await play_fn(prev_item.trackUri)
-                            played_directly = True
-                        except Exception as play_exc:
-                            logger.debug(
-                                "Direct play on idle rewind failed (%s); falling back to add_to_queue + next",
-                                play_exc,
-                            )
-                if not played_directly:
-                    await self.player.add_to_queue(prev_item.trackUri)
-                    await self.player.next()
-
-                rewound = self.state.rewind_to_previous_requested()
-                if rewound is not None:
-                    if self.on_track_prefetch is not None:
-                        self.on_track_prefetch(rewound)
-                    if self.on_queue_change is not None:
-                        await self.on_queue_change()
+            # First click while a track is playing replays the current track from 0:00.
+            # Clicking Previous a second time (within the window, or when idle) rewinds the rolling history.
+            if has_active_track and not is_second_prev_click:
+                await self.player.seek(0)
+                self.state.nowPlaying.positionMs = 0
+                self.state.nowPlaying.updatedAt = int(time.time() * 1000)
+                self._last_prev_click_at = now_mono
+                self.schedule_post_action_resync()
             else:
-                await self.player.previous()
-            self.schedule_post_action_resync((0.6, 1.8, 3.5))
+                prev_item = self.state.peek_previous_requested()
+                if prev_item is not None:
+                    locked = self.state.locked_item()
+                    if locked is not None:
+                        with contextlib.suppress(Exception):
+                            await self.remove_from_queue(locked.trackUri, uid=locked.connectUid)
+
+                    played_directly = False
+                    if not has_active_track:
+                        play_fn = getattr(self.player, "play", None)
+                        if callable(play_fn):
+                            try:
+                                await play_fn(prev_item.trackUri)
+                                played_directly = True
+                            except Exception as play_exc:
+                                logger.debug(
+                                    "Direct play on idle rewind failed (%s); falling back to add_to_queue + next",
+                                    play_exc,
+                                )
+                    if not played_directly:
+                        await self.player.add_to_queue(prev_item.trackUri)
+                        await self.player.next()
+
+                    rewound = self.state.rewind_to_previous_requested()
+                    self._last_prev_click_at = now_mono
+                    if rewound is not None:
+                        if self.on_track_prefetch is not None:
+                            self.on_track_prefetch(rewound)
+                        if self.on_queue_change is not None:
+                            await self.on_queue_change()
+                else:
+                    await self.player.previous()
+                    self._last_prev_click_at = now_mono
+                self.schedule_post_action_resync((0.6, 1.8, 3.5))
         elif action == "seek":
             if value is None:
                 raise ValueError("positionMs is required for seek")
@@ -852,7 +873,21 @@ class SpotifyService:
             queue_changed = False
             if track_changed:
                 np.skipVotes.clear()
-                queue_changed = self.state.mark_track_started(track_uri)
+                queue_changed = self.state.mark_track_started(
+                    track_uri,
+                    title=title,
+                    artist=artist,
+                    album_art_url=image_url,
+                    duration_ms=duration_ms,
+                )
+            else:
+                self.state.sync_current_track_metadata(
+                    track_uri,
+                    title=title,
+                    artist=artist,
+                    album_art_url=image_url,
+                    duration_ms=duration_ms,
+                )
 
             np.trackUri = track_uri
             np.title = title

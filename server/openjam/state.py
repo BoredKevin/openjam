@@ -1082,8 +1082,38 @@ class RoomState:
         self._bump_queue_revision()
         return prev_item
 
-    def mark_track_started(self, track_uri: str | None) -> bool:
-        """Pop the locked item (or head queued item) when playback advances to track_uri."""
+    def sync_current_track_metadata(
+        self,
+        track_uri: str | None,
+        *,
+        title: str | None = None,
+        artist: str | None = None,
+        album_art_url: str | None = None,
+        duration_ms: int = 0,
+    ) -> None:
+        """Keep the active rolling-history entry enriched with resolved Spotify metadata."""
+        cur = self.currentRequestedItem
+        if cur is None or not track_uri or cur.trackUri != track_uri:
+            return
+        if title and not cur.title:
+            cur.title = title
+        if artist and not cur.artist:
+            cur.artist = artist
+        if album_art_url and not cur.albumArtUrl:
+            cur.albumArtUrl = album_art_url
+        if duration_ms > 0 and cur.durationMs <= 0:
+            cur.durationMs = int(duration_ms)
+
+    def mark_track_started(
+        self,
+        track_uri: str | None,
+        *,
+        title: str | None = None,
+        artist: str | None = None,
+        album_art_url: str | None = None,
+        duration_ms: int = 0,
+    ) -> bool:
+        """Pop the locked/head queued item on track change and record ALL played tracks in rolling history."""
         if not track_uri:
             if self.currentRequestedItem is not None:
                 self._push_request_history(self.currentRequestedItem)
@@ -1096,6 +1126,13 @@ class RoomState:
                 if self.currentRequestedItem is not None and self.currentRequestedItem.id != started.id:
                     self._push_request_history(self.currentRequestedItem)
                 self.currentRequestedItem = started
+                self.sync_current_track_metadata(
+                    track_uri,
+                    title=title,
+                    artist=artist,
+                    album_art_url=album_art_url,
+                    duration_ms=duration_ms,
+                )
                 self._bump_queue_revision()
                 return True
 
@@ -1107,15 +1144,45 @@ class RoomState:
                     if self.currentRequestedItem is not None and self.currentRequestedItem.id != started.id:
                         self._push_request_history(self.currentRequestedItem)
                     self.currentRequestedItem = started
+                    self.sync_current_track_metadata(
+                        track_uri,
+                        title=title,
+                        artist=artist,
+                        album_art_url=album_art_url,
+                        duration_ms=duration_ms,
+                    )
                     self._bump_queue_revision()
                     return True
                 break
 
-        # Non-queue track started: preserve currentRequestedItem if this is the rewound track,
-        # otherwise archive the finished requested track into chronological history.
-        if self.currentRequestedItem is not None and self.currentRequestedItem.trackUri != track_uri:
+        # Non-queue track started (e.g. Spotify Radio / autoplay / external playback, or a rewound track):
+        # If this is already the active rewound item, just refresh metadata without duplicating history.
+        if self.currentRequestedItem is not None and self.currentRequestedItem.trackUri == track_uri:
+            self.sync_current_track_metadata(
+                track_uri,
+                title=title,
+                artist=artist,
+                album_art_url=album_art_url,
+                duration_ms=duration_ms,
+            )
+            return False
+
+        if self.currentRequestedItem is not None:
             self._push_request_history(self.currentRequestedItem)
-            self.currentRequestedItem = None
+
+        self.currentRequestedItem = QueueItem(
+            id=secrets.token_urlsafe(8),
+            trackUri=track_uri,
+            title=str(title or ""),
+            artist=str(artist or ""),
+            albumArtUrl=str(album_art_url or ""),
+            durationMs=int(duration_ms or 0),
+            isExplicit=False,
+            addedBy=SPOTIFY_QUEUE_ACTOR,
+            status="queued",
+            source="connect",
+            provider="context",
+        )
         return False
 
     def sync_autoplay_preview(self, entries: list[dict[str, Any]]) -> bool:
