@@ -15,6 +15,7 @@ from spotapi import AsyncClient, Player, Public, SavedSession, browser_login
 from spotapi.catalogue import Catalogue
 from spotapi.models.playback import PlaybackTrack
 
+from .config import load_saved_sp_dc, save_sp_dc
 from .state import QueueItem, RoomState
 
 logger = logging.getLogger("openjam.spotify")
@@ -149,11 +150,15 @@ async def _launch_playwright_channel_login(
             await browser.close()
 
     client = await AsyncClient.from_cookies(f"sp_dc={cookie}")
+    try:
+        save_sp_dc(cookie)
+    except Exception as exc:
+        logger.warning("Could not persist Spotify session to ~/.openjam/session.json: %s", exc)
     if saved is not None:
         try:
             await asyncio.to_thread(saved.save, cookie)
         except Exception as exc:
-            logger.warning("Could not persist Spotify session to keyring: %s", exc)
+            logger.debug("Could not persist Spotify session to keyring: %s", exc)
     return client
 
 
@@ -234,13 +239,17 @@ class SpotifyService:
         self._rate_limited_until: float = 0.0
 
     async def _open_with_sp_dc(self, saved: SavedSession, cookie: str) -> AsyncClient:
-        """Authenticate using sp_dc, saving to keyring when available and falling back to in-memory."""
+        """Authenticate using sp_dc and persist it to ~/.openjam/session.json (plus keyring when available)."""
+        try:
+            save_sp_dc(cookie)
+        except Exception as file_exc:
+            logger.warning("Could not persist sp_dc to ~/.openjam/session.json: %s", file_exc)
         try:
             await asyncio.to_thread(saved.save, cookie)
             return await saved.open()
         except Exception as keyring_exc:
-            logger.info(
-                "System keyring unavailable (%s); using in-memory sp_dc session.",
+            logger.debug(
+                "System keyring unavailable (%s); using ~/.openjam/session.json sp_dc session.",
                 keyring_exc,
             )
             return await AsyncClient.from_cookies(f"sp_dc={cookie}")
@@ -252,6 +261,7 @@ class SpotifyService:
             _normalize_sp_dc(sp_dc)
             or _normalize_sp_dc(os.environ.get("OPENJAM_SP_DC"))
             or _normalize_sp_dc(os.environ.get("SPOTIFY_COOKIE"))
+            or _normalize_sp_dc(load_saved_sp_dc())
         )
 
         if cookie:

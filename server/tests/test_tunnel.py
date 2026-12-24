@@ -62,6 +62,7 @@ async def test_tunnel_manager_register_and_revoke() -> None:
     mock_client.delete = AsyncMock(return_value=del_resp)
 
     with (
+        patch("openjam.tunnel.ensure_cloudflared", AsyncMock(return_value="/tmp/cloudflared")),
         patch("asyncio.create_subprocess_exec", AsyncMock(return_value=fake_proc)),
         patch("httpx.AsyncClient", return_value=mock_client),
     ):
@@ -110,6 +111,7 @@ async def test_tunnel_manager_retries_on_422_health_check() -> None:
     mock_client.post = AsyncMock(side_effect=[fail_422, fail_422, ok_resp])
 
     with (
+        patch("openjam.tunnel.ensure_cloudflared", AsyncMock(return_value="/tmp/cloudflared")),
         patch("asyncio.create_subprocess_exec", AsyncMock(return_value=fake_proc)),
         patch("httpx.AsyncClient", return_value=mock_client),
         patch("openjam.tunnel.BROKER_RETRY_DELAYS_SEC", (0.01, 0.01, 0.01)),
@@ -147,6 +149,7 @@ async def test_tunnel_manager_takeover_and_stop_without_revoke() -> None:
     mock_client.delete = AsyncMock()
 
     with (
+        patch("openjam.tunnel.ensure_cloudflared", AsyncMock(return_value="/tmp/cloudflared")),
         patch("asyncio.create_subprocess_exec", AsyncMock(return_value=fake_proc)),
         patch("httpx.AsyncClient", return_value=mock_client),
     ):
@@ -165,3 +168,37 @@ async def test_tunnel_manager_takeover_and_stop_without_revoke() -> None:
         await mgr.stop(revoke=False)
         mock_client.delete.assert_not_awaited()
         fake_proc.terminate.assert_called_once()
+
+
+def test_cloudflared_download_url_matrix() -> None:
+    from openjam.tunnel import cloudflared_download_url
+
+    url, is_tgz = cloudflared_download_url("Windows", "AMD64")
+    assert url.endswith("cloudflared-windows-amd64.exe") and not is_tgz
+
+    url, is_tgz = cloudflared_download_url("Darwin", "arm64")
+    assert url.endswith("cloudflared-darwin-arm64.tgz") and is_tgz
+
+    url, is_tgz = cloudflared_download_url("Darwin", "x86_64")
+    assert url.endswith("cloudflared-darwin-amd64.tgz") and is_tgz
+
+    url, is_tgz = cloudflared_download_url("Linux", "x86_64")
+    assert url.endswith("cloudflared-linux-amd64") and not is_tgz
+
+    url, is_tgz = cloudflared_download_url("Linux", "aarch64")
+    assert url.endswith("cloudflared-linux-arm64") and not is_tgz
+
+
+def test_persistent_openjam_config_and_session(tmp_path) -> None:
+    from openjam.config import clear_saved_sp_dc, load_cli_config, load_saved_sp_dc, save_cli_config, save_sp_dc
+
+    assert load_saved_sp_dc(tmp_path) == ""
+    save_sp_dc("AQTestToken123", tmp_path)
+    assert load_saved_sp_dc(tmp_path) == "AQTestToken123"
+    clear_saved_sp_dc(tmp_path)
+    assert load_saved_sp_dc(tmp_path) == ""
+
+    save_cli_config({"port": 9000, "host": "0.0.0.0"}, tmp_path)
+    cfg = load_cli_config(tmp_path)
+    assert cfg["port"] == 9000
+    assert cfg["host"] == "0.0.0.0"

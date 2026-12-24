@@ -35,8 +35,10 @@ PIN_MAX_ATTEMPTS = 5
 PIN_LOCKOUT_SEC = 300
 DEFAULT_HANDOFF_TTL_SEC = 300
 STALE_GUEST_GRACE_SEC = 120.0
-DEFAULT_BANS_PATH = Path.home() / ".openjam" / "bans.json"
-DEFAULT_SETTINGS_PATH = Path.home() / ".openjam" / "settings.json"
+from .config import get_config_dir
+
+DEFAULT_BANS_PATH = get_config_dir() / "bans.json"
+DEFAULT_SETTINGS_PATH = get_config_dir() / "settings.json"
 GLOBAL_LYRICS_OFFSET_MIN_MS = -5000
 GLOBAL_LYRICS_OFFSET_MAX_MS = 5000
 

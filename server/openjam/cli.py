@@ -16,6 +16,7 @@ import qrcode
 import uvicorn
 
 from .app import create_app
+from .config import load_cli_config
 from .state import RoomState
 from .tunnel import TunnelManager
 
@@ -272,9 +273,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="openjam", description="OpenJam Host CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    saved_cfg = load_cli_config()
+    default_host = str(saved_cfg.get("host") or "127.0.0.1")
+    default_port = int(saved_cfg.get("port") or 8000)
+    default_broker = str(saved_cfg.get("brokerUrl") or DEFAULT_BROKER_URL)
+
     start_p = sub.add_parser("start", help="Start the OpenJam Host server and tunnel")
-    start_p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1; use 0.0.0.0 behind a proxy)")
-    start_p.add_argument("--port", type=int, default=8000, help="Local port (default: 8000)")
+    start_p.add_argument("--host", default=default_host, help="Bind host (default: 127.0.0.1; use 0.0.0.0 behind a proxy)")
+    start_p.add_argument("--port", type=int, default=default_port, help="Local port (default: 8000)")
     start_p.add_argument(
         "--sp-dc",
         dest="sp_dc",
@@ -293,7 +299,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     start_p.add_argument(
         "--broker",
-        default=DEFAULT_BROKER_URL,
+        default=default_broker,
         help=f"Broker base URL (default: {DEFAULT_BROKER_URL})",
     )
     start_p.add_argument(
