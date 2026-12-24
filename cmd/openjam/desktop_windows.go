@@ -142,6 +142,13 @@ func runDesktopOrCLI() int {
 	// so the UI is visible right away and never exits on transient tunnel errors.
 	showOrCreateWindow()
 	startTunnel()
+	if rt.Spotify != nil {
+		go func() {
+			if err := rt.Spotify.Start(context.Background(), rt.Opts.SpDC, rt.Opts.SpT); err != nil {
+				rt.Logger.Info("spotify not connected yet", "err", err)
+			}
+		}()
+	}
 
 	if err := wailsApp.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "Wails error: %v\n", err)
@@ -286,9 +293,17 @@ func buildDesktopMux(rt *app.Runtime, ds *desktopState, retryTunnel func(), open
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sp_dc is required"})
 			return
 		}
-		if err := app.SaveSpDC(strings.TrimSpace(body.SpDC), strings.TrimSpace(body.SpT)); err != nil {
+		spDC, spT := strings.TrimSpace(body.SpDC), strings.TrimSpace(body.SpT)
+		if err := app.SaveSpDC(spDC, spT); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
+		}
+		if rt.Spotify != nil {
+			rt.Spotify.Stop()
+			if err := rt.Spotify.Start(context.Background(), spDC, spT); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Saved, but Spotify auth failed: " + err.Error()})
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})

@@ -95,7 +95,10 @@ func NewRuntime(opts Options, state *core.RoomState) *Runtime {
 	})
 	rt.Server = srv
 
-	if !opts.NoSpotify && opts.Backend != nil {
+	if !opts.NoSpotify {
+		if opts.Backend == nil {
+			opts.Backend = spotify.NewSpogoBackend(core.DefaultConfigDir())
+		}
 		spSvc := spotify.NewService(state, opts.Backend, spotify.Callbacks{
 			OnNowPlaying: func(np core.NowPlaying) {
 				srv.Hub().Broadcast("now_playing", np)
