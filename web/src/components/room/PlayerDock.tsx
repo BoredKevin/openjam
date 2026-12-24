@@ -107,15 +107,20 @@ const PlaybackScrubber = memo(function PlaybackScrubber({
       return;
     }
 
-    let rafId = 0;
     const tick = () => {
-      if (draggingRef.current === null) {
+      if (!document.hidden && draggingRef.current === null) {
         syncDom(computeCurrentMs());
       }
-      rafId = window.requestAnimationFrame(tick);
     };
-    rafId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(rafId);
+    const intervalId = window.setInterval(tick, 250);
+    const onVisibility = () => {
+      if (!document.hidden) tick();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [frozen, isPlaying, positionMs, durationMs, updatedAt]);
 
   const commitSeek = () => {
@@ -293,7 +298,7 @@ export const PlayerDock = memo(function PlayerDock({
                     type="button"
                     onClick={() => void onPlaybackAction("next")}
                     disabled={!hasTrack || actionLocked}
-                    className={`inline-flex items-center gap-2.5 rounded-full bg-white/[0.18] font-semibold text-white backdrop-blur-md transition hover:bg-white/[0.26] active:scale-95 disabled:opacity-45 ${
+                    className={`inline-flex items-center gap-2.5 rounded-full bg-white/[0.18] font-semibold text-white transition hover:bg-white/[0.26] active:scale-95 disabled:opacity-45 ${
                       compact ? "h-9 px-5 text-xs" : "h-12 px-7 text-[15px]"
                     }`}
                   >
@@ -305,7 +310,7 @@ export const PlayerDock = memo(function PlayerDock({
                     type="button"
                     onClick={() => void onVoteSkip()}
                     disabled={!hasTrack || hasVoted || actionLocked}
-                    className={`tabular-nums inline-flex items-center gap-2.5 rounded-full font-semibold backdrop-blur-md transition active:scale-95 disabled:cursor-default ${
+                    className={`tabular-nums inline-flex items-center gap-2.5 rounded-full font-semibold transition active:scale-95 disabled:cursor-default ${
                       compact ? "h-9 px-5 text-xs" : "h-12 px-7 text-[15px]"
                     } ${
                       hasVoted
@@ -440,7 +445,7 @@ export const PlayerDock = memo(function PlayerDock({
           >
             <ListMusic className={compact ? "h-5 w-5" : "h-6 w-6"} />
             {upNextCount > 0 && activeMode !== "queue" && (
-              <span className="tabular-nums absolute -right-0.5 top-0 flex h-4.5 min-w-[1.125rem] items-center justify-center rounded-full bg-white/25 px-1 text-[10px] font-bold text-white backdrop-blur-md">
+              <span className="tabular-nums absolute -right-0.5 top-0 flex h-4.5 min-w-[1.125rem] items-center justify-center rounded-full bg-white/25 px-1 text-[10px] font-bold text-white">
                 {upNextCount > 99 ? "99+" : upNextCount}
               </span>
             )}

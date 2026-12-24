@@ -21,6 +21,21 @@ import {
   resolveRoomCode,
   saveStoredSession,
 } from "./lib/hostClient";
+import { useMediaQuery } from "./hooks/useMediaQuery";
+import {
+  anchorNowPlayingState,
+  evaluateTimestampStability,
+  loadSavedLyricsOffsetMs,
+  LYRICS_OFFSET_MAX_MS,
+  LYRICS_OFFSET_MIN_MS,
+  LYRICS_OFFSET_STEP_MS,
+  projectLivePositionMs,
+  sameSkipVotes,
+  saveLyricsOffsetMs,
+  updateClockOffsetSample,
+  type ClockSyncState,
+  type StabilityGateState,
+} from "./lib/playbackSync";
 import type {
   BanRecord,
   ConnectionStatus,
@@ -34,77 +49,6 @@ import type {
   StoredSession,
   TrackResult,
 } from "./types/openjam";
-
-interface ClockSyncState {
-  /** Estimated (serverTimeMs - localDateNowMs) in milliseconds. */
-  offsetMs: number;
-  bestRttMs: number;
-  samples: number;
-}
-
-function projectLivePositionMs(np: NowPlaying, nowLocalMs: number): number {
-  let pos = Math.max(0, np.positionMs);
-  if (np.isPlaying) {
-    const anchorMs = np.syncedAtLocalMs ?? np.updatedAt;
-    pos += Math.max(0, nowLocalMs - anchorMs);
-  }
-  return np.durationMs > 0 ? Math.min(np.durationMs, pos) : pos;
-}
-
-function sameSkipVotes(a: string[], b: string[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-const LYRICS_OFFSET_STORAGE_KEY = "openjam_lyrics_offset_ms";
-const LYRICS_OFFSET_MIN_MS = -5000;
-const LYRICS_OFFSET_MAX_MS = 5000;
-const LYRICS_OFFSET_STEP_MS = 100;
-
-function loadSavedLyricsOffsetMs(): number {
-  try {
-    const raw = localStorage.getItem(LYRICS_OFFSET_STORAGE_KEY);
-    if (!raw) return 0;
-    const num = Number(raw);
-    if (!Number.isFinite(num)) return 0;
-    return Math.max(LYRICS_OFFSET_MIN_MS, Math.min(LYRICS_OFFSET_MAX_MS, Math.round(num)));
-  } catch {
-    return 0;
-  }
-}
-
-function saveLyricsOffsetMs(ms: number): void {
-  try {
-    localStorage.setItem(LYRICS_OFFSET_STORAGE_KEY, String(ms));
-  } catch {
-    // ignore storage quota errors
-  }
-}
-
-function useMediaQuery(query: string): boolean {
-  const [matches, setMatches] = useState<boolean>(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-      return false;
-    }
-    return window.matchMedia(query).matches;
-  });
-
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-      return;
-    }
-    const mql = window.matchMedia(query);
-    const onChange = (e: MediaQueryListEvent) => setMatches(e.matches);
-    setMatches(mql.matches);
-    mql.addEventListener("change", onChange);
-    return () => mql.removeEventListener("change", onChange);
-  }, [query]);
-
-  return matches;
-}
 
 export function App() {
   const { t, locale, setLocale } = useT();
@@ -159,10 +103,7 @@ export function App() {
   const lastBurstTrackRef = useRef<string | null>(null);
   const playbackPendingRef = useRef<boolean>(false);
   const queuePendingRef = useRef<boolean>(false);
-  const stabilityRef = useRef<{
-    awaitingStable: boolean;
-    lastSample: { trackUri: string; positionMs: number; localMs: number } | null;
-  }>({ awaitingStable: false, lastSample: null });
+  const stabilityRef = useRef<StabilityGateState>({ awaitingStable: false, lastSample: null });
   const stabilityTimerRef = useRef<number | null>(null);
 
   snapshotRef.current = snapshot;
@@ -170,56 +111,19 @@ export function App() {
 
   const updateClockOffset = useCallback(
     (serverTimeMs: number, midpointLocalMs: number, rttMs: number) => {
-      if (!Number.isFinite(serverTimeMs) || serverTimeMs <= 0) return;
-      const sampleOffset = serverTimeMs - midpointLocalMs;
-      const prev = clockSyncRef.current;
-      if (!prev) {
-        clockSyncRef.current = {
-          offsetMs: sampleOffset,
-          bestRttMs: Math.max(10, rttMs),
-          samples: 1,
-        };
-        return;
-      }
-      // Accept immediately on large clock jump, otherwise ignore high-jitter spikes.
-      if (Math.abs(sampleOffset - prev.offsetMs) > 500) {
-        clockSyncRef.current = {
-          offsetMs: sampleOffset,
-          bestRttMs: Math.max(10, rttMs),
-          samples: prev.samples + 1,
-        };
-        return;
-      }
-      if (rttMs > prev.bestRttMs * 2.2 && prev.samples >= 2) {
-        return;
-      }
-      const alpha = rttMs <= prev.bestRttMs ? 0.5 : 0.25;
-      clockSyncRef.current = {
-        offsetMs: prev.offsetMs + (sampleOffset - prev.offsetMs) * alpha,
-        bestRttMs: Math.max(10, Math.min(prev.bestRttMs * 1.05, rttMs)),
-        samples: prev.samples + 1,
-      };
+      clockSyncRef.current = updateClockOffsetSample(
+        clockSyncRef.current,
+        serverTimeMs,
+        midpointLocalMs,
+        rttMs
+      );
     },
     []
   );
 
   const anchorNowPlaying = useCallback(
-    (np: NowPlaying, serverTimeMs?: number, midpointLocalMs?: number): NowPlaying => {
-      const serverRef = serverTimeMs ?? np.serverTimeMs ?? np.updatedAt;
-      let syncedAtLocalMs: number;
-      if (midpointLocalMs !== undefined) {
-        // Direct RTT-measured HTTP response: map np.updatedAt relative to the midpoint.
-        syncedAtLocalMs = midpointLocalMs - (serverRef - np.updatedAt);
-      } else if (clockSyncRef.current) {
-        // Push frame (WS/SSE): convert host timestamp to client clock using calibrated offset.
-        syncedAtLocalMs = np.updatedAt - clockSyncRef.current.offsetMs;
-      } else {
-        // Fallback before first /api/sync completes: server projects positionMs to serverRef.
-        const ageMs = Math.max(0, serverRef - np.updatedAt);
-        syncedAtLocalMs = Date.now() - ageMs;
-      }
-      return { ...np, syncedAtLocalMs };
-    },
+    (np: NowPlaying, serverTimeMs?: number, midpointLocalMs?: number): NowPlaying =>
+      anchorNowPlayingState(np, clockSyncRef.current, serverTimeMs, midpointLocalMs),
     []
   );
 
@@ -255,52 +159,12 @@ export function App() {
 
   const evaluateStabilitySample = useCallback(
     (anchored: NowPlaying) => {
-      const sampleLocalMs = anchored.syncedAtLocalMs ?? Date.now();
-      if (!anchored.isPlaying || !anchored.trackUri) {
-        stabilityRef.current = { awaitingStable: false, lastSample: null };
+      const decision = evaluateTimestampStability(stabilityRef.current, anchored);
+      if (decision.status === "unfreeze") {
         setLyricsFrozen(false);
-        return;
-      }
-
-      const currentSample = {
-        trackUri: anchored.trackUri,
-        positionMs: anchored.positionMs,
-        localMs: sampleLocalMs,
-      };
-
-      if (!stabilityRef.current.awaitingStable) {
-        stabilityRef.current.lastSample = currentSample;
-        return;
-      }
-
-      const prev = stabilityRef.current.lastSample;
-      if (!prev || prev.trackUri !== currentSample.trackUri) {
-        // Sample #1 after freeze: wait for a second server timestamp whose delta aligns.
-        stabilityRef.current.lastSample = currentSample;
+      } else if (decision.status === "hold") {
         setLyricsFrozen(true);
-        scheduleStabilityCheck(550);
-        return;
-      }
-
-      const dtLocal = currentSample.localMs - prev.localMs;
-      if (dtLocal < 150) {
-        // Too close to the previous frame to measure playback rate; wait for next sample.
-        setLyricsFrozen(true);
-        scheduleStabilityCheck(500);
-        return;
-      }
-
-      const dtPos = currentSample.positionMs - prev.positionMs;
-      const alignmentErrorMs = Math.abs(dtPos - dtLocal);
-      if (alignmentErrorMs <= 450) {
-        // Two consecutive server timestamps align within tolerance -> safe to resume lyrics.
-        stabilityRef.current = { awaitingStable: false, lastSample: currentSample };
-        setLyricsFrozen(false);
-      } else {
-        // Delta did not align (still settling or jittery) -> keep frozen and re-check.
-        stabilityRef.current.lastSample = currentSample;
-        setLyricsFrozen(true);
-        scheduleStabilityCheck(650);
+        scheduleStabilityCheck(decision.recheckDelayMs);
       }
     },
     [scheduleStabilityCheck]
@@ -906,15 +770,18 @@ export function App() {
     }
   }, [beginLyricsFreeze, scheduleSyncBurst, showToast, t]);
 
-  const handleApprove = useCallback(
-    async (itemId: string) => {
-      if (!clientRef.current || queuePendingRef.current || itemId.startsWith("opt-")) return;
+  const runQueueAction = useCallback(
+    async (
+      fn: (client: HostClient) => Promise<{ queue?: QueuePayload }>,
+      successToast?: string
+    ) => {
+      if (!clientRef.current || queuePendingRef.current) return;
       queuePendingRef.current = true;
       setQueuePending(true);
       try {
-        const res = await clientRef.current.approveQueueItem(itemId);
+        const res = await fn(clientRef.current);
         applyQueuePayload(res.queue);
-        showToast(t("toastTrackApproved"));
+        if (successToast) showToast(successToast);
       } catch (err) {
         showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
       } finally {
@@ -923,96 +790,52 @@ export function App() {
       }
     },
     [applyQueuePayload, showToast, t]
+  );
+
+  const handleApprove = useCallback(
+    async (itemId: string) => {
+      if (itemId.startsWith("opt-")) return;
+      await runQueueAction((c) => c.approveQueueItem(itemId), t("toastTrackApproved"));
+    },
+    [runQueueAction, t]
   );
 
   const handleReject = useCallback(
     async (itemId: string) => {
-      if (!clientRef.current || queuePendingRef.current || itemId.startsWith("opt-")) return;
-      queuePendingRef.current = true;
-      setQueuePending(true);
-      try {
-        const res = await clientRef.current.updateQueueItem(itemId, "reject");
-        applyQueuePayload(res.queue);
-      } catch (err) {
-        showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
-      } finally {
-        queuePendingRef.current = false;
-        setQueuePending(false);
-      }
+      if (itemId.startsWith("opt-")) return;
+      await runQueueAction((c) => c.updateQueueItem(itemId, "reject"));
     },
-    [applyQueuePayload, showToast, t]
+    [runQueueAction]
   );
 
   const handleRemove = useCallback(
     async (itemId: string) => {
-      if (!clientRef.current || queuePendingRef.current || itemId.startsWith("opt-")) return;
-      queuePendingRef.current = true;
-      setQueuePending(true);
-      try {
-        const res = await clientRef.current.removeQueueItem(itemId);
-        applyQueuePayload(res.queue);
-      } catch (err) {
-        showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
-      } finally {
-        queuePendingRef.current = false;
-        setQueuePending(false);
-      }
+      if (itemId.startsWith("opt-")) return;
+      await runQueueAction((c) => c.removeQueueItem(itemId));
     },
-    [applyQueuePayload, showToast, t]
+    [runQueueAction]
   );
 
   const handlePlayNext = useCallback(
     async (itemId: string) => {
-      if (!clientRef.current || queuePendingRef.current || itemId.startsWith("opt-")) return;
-      queuePendingRef.current = true;
-      setQueuePending(true);
-      try {
-        const res = await clientRef.current.updateQueueItem(itemId, "play_next");
-        applyQueuePayload(res.queue);
-        showToast(t("toastTrackMovedNext"));
-      } catch (err) {
-        showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
-      } finally {
-        queuePendingRef.current = false;
-        setQueuePending(false);
-      }
+      if (itemId.startsWith("opt-")) return;
+      await runQueueAction((c) => c.updateQueueItem(itemId, "play_next"), t("toastTrackMovedNext"));
     },
-    [applyQueuePayload, showToast, t]
+    [runQueueAction, t]
   );
 
   const handleMove = useCallback(
     async (itemId: string, targetIndex: number) => {
-      if (!clientRef.current || queuePendingRef.current || itemId.startsWith("opt-")) return;
-      queuePendingRef.current = true;
-      setQueuePending(true);
-      try {
-        const res = await clientRef.current.updateQueueItem(itemId, "move", targetIndex);
-        applyQueuePayload(res.queue);
-      } catch (err) {
-        showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
-      } finally {
-        queuePendingRef.current = false;
-        setQueuePending(false);
-      }
+      if (itemId.startsWith("opt-")) return;
+      await runQueueAction((c) => c.updateQueueItem(itemId, "move", targetIndex));
     },
-    [applyQueuePayload, showToast, t]
+    [runQueueAction]
   );
 
-  const handleClearQueue = useCallback(async () => {
-    if (!clientRef.current || queuePendingRef.current) return;
-    queuePendingRef.current = true;
-    setQueuePending(true);
-    try {
-      const res = await clientRef.current.clearQueue(false);
-      applyQueuePayload(res.queue);
-      showToast(t("toastQueueCleared"));
-    } catch (err) {
-      showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
-    } finally {
-      queuePendingRef.current = false;
-      setQueuePending(false);
-    }
-  }, [applyQueuePayload, showToast, t]);
+  const handleClearQueue = useCallback(
+    async () => runQueueAction((c) => c.clearQueue(false), t("toastQueueCleared")),
+    [runQueueAction, t]
+  );
 
   const handleReorder = useCallback(
     async (orderedIds: string[]) => {
@@ -1229,7 +1052,7 @@ export function App() {
                   onClick={() => setMembersOpen(true)}
                   aria-label={t("membersTitle")}
                   title={t("membersTitle")}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/[0.12] px-2 py-0.5 text-white/80 backdrop-blur-md transition hover:bg-white/[0.22] hover:text-white active:scale-95"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/[0.12] px-2 py-0.5 text-white/80 transition hover:bg-white/[0.22] hover:text-white active:scale-95"
                 >
                   <Users className="h-3.5 w-3.5" />
                   <span className="tabular-nums font-medium">{activeMemberCount}</span>
@@ -1242,7 +1065,7 @@ export function App() {
                 type="button"
                 onClick={() => setLocale(locale === "en" ? "id" : "en")}
                 aria-label="Toggle language"
-                className={`flex shrink-0 items-center justify-center rounded-full bg-white/[0.15] font-semibold uppercase tracking-wide text-white/90 backdrop-blur-md transition hover:bg-white/[0.25] hover:text-white active:scale-95 ${
+                className={`flex shrink-0 items-center justify-center rounded-full bg-white/[0.15] font-semibold uppercase tracking-wide text-white/90 transition hover:bg-white/[0.25] hover:text-white active:scale-95 ${
                   isCompactHeight ? "h-7 px-2.5 text-[11px]" : "h-8 px-3 text-xs"
                 }`}
               >
@@ -1253,7 +1076,7 @@ export function App() {
                 onClick={() => setQrOpen(true)}
                 aria-label={t("shareRoom")}
                 title={t("shareRoom")}
-                className={`flex shrink-0 items-center justify-center rounded-full bg-white/[0.15] text-white/90 backdrop-blur-md transition hover:bg-white/[0.25] hover:text-white active:scale-95 ${
+                className={`flex shrink-0 items-center justify-center rounded-full bg-white/[0.15] text-white/90 transition hover:bg-white/[0.25] hover:text-white active:scale-95 ${
                   isCompactHeight ? "h-7 w-7" : "h-8 w-8"
                 }`}
               >
@@ -1264,7 +1087,7 @@ export function App() {
                 onClick={handleLeave}
                 aria-label={t("leaveRoom")}
                 title={t("leaveRoom")}
-                className={`flex shrink-0 items-center justify-center rounded-full bg-white/[0.15] text-white/90 backdrop-blur-md transition hover:bg-red-500/35 hover:text-white active:scale-95 ${
+                className={`flex shrink-0 items-center justify-center rounded-full bg-white/[0.15] text-white/90 transition hover:bg-red-500/35 hover:text-white active:scale-95 ${
                   isCompactHeight ? "h-7 w-7" : "h-8 w-8"
                 }`}
               >
@@ -1280,7 +1103,7 @@ export function App() {
                 initial={{ opacity: 0, y: -8 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -8 }}
-                className="mx-auto mb-2 flex shrink-0 items-center justify-center gap-2 rounded-full bg-amber-500/20 px-4 py-1.5 text-xs font-medium text-amber-100 backdrop-blur-lg"
+                className="mx-auto mb-2 flex shrink-0 items-center justify-center gap-2 rounded-full bg-amber-500/20 px-4 py-1.5 text-xs font-medium border border-amber-400/25 text-amber-100"
               >
                 <WifiOff className="h-3.5 w-3.5" />
                 <span>

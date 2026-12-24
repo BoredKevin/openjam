@@ -43,7 +43,7 @@ const LyricsOffsetControl = memo(function LyricsOffsetControl({
             animate={{ opacity: 1, x: 0 }}
             exit={{ opacity: 0, x: 18 }}
             transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-            className="flex items-center gap-0.5 rounded-full bg-white/[0.18] px-1.5 py-1 text-xs text-white shadow-sm backdrop-blur-md"
+            className="flex items-center gap-0.5 rounded-full bg-white/[0.18] px-1.5 py-1 text-xs text-white shadow-sm"
             title={t("lyricsOffsetHint")}
           >
             <button
@@ -93,7 +93,7 @@ const LyricsOffsetControl = memo(function LyricsOffsetControl({
             onClick={() => setOpen(true)}
             aria-label={t("lyricsOffsetToggle")}
             title={t("lyricsOffsetHint")}
-            className={`flex h-9 items-center justify-center gap-1.5 rounded-full bg-white/[0.16] text-xs font-semibold text-white/90 backdrop-blur-md transition hover:bg-white/[0.26] hover:text-white active:scale-95 ${
+            className={`flex h-9 items-center justify-center gap-1.5 rounded-full bg-white/[0.16] text-xs font-semibold text-white/90 transition hover:bg-white/[0.26] hover:text-white active:scale-95 ${
               offsetMs !== 0 ? "px-3 tabular-nums" : "w-9"
             }`}
           >

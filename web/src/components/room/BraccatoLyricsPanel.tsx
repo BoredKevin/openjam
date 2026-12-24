@@ -93,6 +93,9 @@ blyrics-line-scroll-timing-function = cubic-bezier(0.22, 1, 0.36, 1);
   padding-block: 0.85rem !important;
   margin-block: 0 !important;
   contain: layout style;
+}
+
+.blyrics--line.blyrics--active {
   will-change: transform, opacity;
 }
 
@@ -269,7 +272,8 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
       const playing = nowPlayingRef.current.isPlaying;
       if (el && el.offsetParent !== null) {
         const timeSec = computeTimeSec();
-        if (Math.abs(timeSec - lastTimeSec) >= 0.04 || el.playing !== playing) {
+        const minDeltaSec = lyrics?.syncType === "word" ? 0.04 : 0.15;
+        if (Math.abs(timeSec - lastTimeSec) >= minDeltaSec || el.playing !== playing) {
           el.currentTime = timeSec;
           el.playing = playing;
           lastTimeSec = timeSec;
@@ -348,6 +352,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
     nowPlaying.updatedAt,
     nowPlaying.syncedAtLocalMs,
     offsetMs,
+    lyrics?.syncType,
   ]);
 
   useEffect(() => {
@@ -519,7 +524,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
                     }}
                     aria-label={t("lyricsResumeAutoscroll")}
                     title={t("lyricsResumeAutoscroll")}
-                    className="absolute left-1/2 top-2.5 z-20 flex h-10 w-10 -translate-x-1/2 items-center justify-center rounded-full bg-white/[0.22] text-white shadow-lg backdrop-blur-md transition hover:scale-105 hover:bg-white/[0.32] active:scale-95"
+                    className="absolute left-1/2 top-2.5 z-20 flex h-10 w-10 -translate-x-1/2 items-center justify-center rounded-full border border-white/20 bg-neutral-900/75 text-white shadow-lg transition hover:scale-105 hover:bg-neutral-800/85 active:scale-95"
                   >
                     <svg
                       xmlns="http://www.w3.org/2000/svg"

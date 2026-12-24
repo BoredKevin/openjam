@@ -463,7 +463,7 @@ export const QueueDrawer = memo(function QueueDrawer({
       {/* Inline Apple Music-style Search Bar right at the top of Queue */}
       <div className="mb-3 shrink-0">
         <div
-          className={`flex items-center gap-2.5 rounded-2xl bg-white/[0.15] px-4 py-3 backdrop-blur-md transition focus-within:bg-white/[0.20] ${
+          className={`flex items-center gap-2.5 rounded-2xl bg-white/[0.15] px-4 py-3 transition focus-within:bg-white/[0.20] ${
             queueingBlockedReason ? "opacity-70" : ""
           }`}
         >
