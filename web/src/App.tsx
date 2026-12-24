@@ -149,6 +149,9 @@ export function App() {
   const [bans, setBans] = useState<BanRecord[]>([]);
   const [removedNotice, setRemovedNotice] = useState<MemberRemovedPayload | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [playbackPending, setPlaybackPending] = useState<boolean>(false);
+  const [queuePending, setQueuePending] = useState<boolean>(false);
+  const [lyricsFrozen, setLyricsFrozen] = useState<boolean>(false);
 
   const clientRef = useRef<HostClient | null>(null);
   const snapshotRef = useRef<RoomSnapshot | null>(null);
@@ -161,6 +164,13 @@ export function App() {
   const syncTimersRef = useRef<number[]>([]);
   const syncInFlightRef = useRef<boolean>(false);
   const lastBurstTrackRef = useRef<string | null>(null);
+  const playbackPendingRef = useRef<boolean>(false);
+  const queuePendingRef = useRef<boolean>(false);
+  const stabilityRef = useRef<{
+    awaitingStable: boolean;
+    lastSample: { trackUri: string; positionMs: number; localMs: number } | null;
+  }>({ awaitingStable: false, lastSample: null });
+  const stabilityTimerRef = useRef<number | null>(null);
 
   snapshotRef.current = snapshot;
   sessionRef.current = session;
@@ -225,7 +235,83 @@ export function App() {
       window.clearTimeout(id);
     }
     syncTimersRef.current = [];
+    if (stabilityTimerRef.current !== null) {
+      window.clearTimeout(stabilityTimerRef.current);
+      stabilityTimerRef.current = null;
+    }
   }, []);
+
+  const beginLyricsFreeze = useCallback(() => {
+    stabilityRef.current = { awaitingStable: true, lastSample: null };
+    setLyricsFrozen(true);
+  }, []);
+
+  const performHostSyncRef = useRef<(triggerRefresh?: boolean) => Promise<void>>(async () => {});
+
+  const scheduleStabilityCheck = useCallback((delayMs: number) => {
+    if (stabilityTimerRef.current !== null) {
+      window.clearTimeout(stabilityTimerRef.current);
+    }
+    stabilityTimerRef.current = window.setTimeout(() => {
+      stabilityTimerRef.current = null;
+      if (stabilityRef.current.awaitingStable) {
+        void performHostSyncRef.current(true);
+      }
+    }, delayMs);
+  }, []);
+
+  const evaluateStabilitySample = useCallback(
+    (anchored: NowPlaying) => {
+      const sampleLocalMs = anchored.syncedAtLocalMs ?? Date.now();
+      if (!anchored.isPlaying || !anchored.trackUri) {
+        stabilityRef.current = { awaitingStable: false, lastSample: null };
+        setLyricsFrozen(false);
+        return;
+      }
+
+      const currentSample = {
+        trackUri: anchored.trackUri,
+        positionMs: anchored.positionMs,
+        localMs: sampleLocalMs,
+      };
+
+      if (!stabilityRef.current.awaitingStable) {
+        stabilityRef.current.lastSample = currentSample;
+        return;
+      }
+
+      const prev = stabilityRef.current.lastSample;
+      if (!prev || prev.trackUri !== currentSample.trackUri) {
+        // Sample #1 after freeze: wait for a second server timestamp whose delta aligns.
+        stabilityRef.current.lastSample = currentSample;
+        setLyricsFrozen(true);
+        scheduleStabilityCheck(550);
+        return;
+      }
+
+      const dtLocal = currentSample.localMs - prev.localMs;
+      if (dtLocal < 150) {
+        // Too close to the previous frame to measure playback rate; wait for next sample.
+        setLyricsFrozen(true);
+        scheduleStabilityCheck(500);
+        return;
+      }
+
+      const dtPos = currentSample.positionMs - prev.positionMs;
+      const alignmentErrorMs = Math.abs(dtPos - dtLocal);
+      if (alignmentErrorMs <= 450) {
+        // Two consecutive server timestamps align within tolerance -> safe to resume lyrics.
+        stabilityRef.current = { awaitingStable: false, lastSample: currentSample };
+        setLyricsFrozen(false);
+      } else {
+        // Delta did not align (still settling or jittery) -> keep frozen and re-check.
+        stabilityRef.current.lastSample = currentSample;
+        setLyricsFrozen(true);
+        scheduleStabilityCheck(650);
+      }
+    },
+    [scheduleStabilityCheck]
+  );
 
   const performHostSync = useCallback(
     async (triggerRefresh = false) => {
@@ -237,6 +323,8 @@ export function App() {
         if (clientRef.current !== client) return;
         updateClockOffset(data.serverTimeMs, midpointLocalMs, rttMs);
         const anchored = anchorNowPlaying(data.nowPlaying, data.serverTimeMs, midpointLocalMs);
+        const wasAwaitingStable = stabilityRef.current.awaitingStable;
+        evaluateStabilitySample(anchored);
         const nowLocal = Date.now();
         setSnapshot((prev) => {
           if (!prev) return prev;
@@ -253,7 +341,7 @@ export function App() {
           const curLive = projectLivePositionMs(cur, nowLocal);
           const nextLive = projectLivePositionMs(anchored, nowLocal);
           const driftMs = Math.abs(nextLive - curLive);
-          if (!metadataChanged && driftMs < 120) {
+          if (!wasAwaitingStable && !metadataChanged && driftMs < 120) {
             return prev;
           }
           return { ...prev, nowPlaying: anchored };
@@ -264,8 +352,9 @@ export function App() {
         syncInFlightRef.current = false;
       }
     },
-    [anchorNowPlaying, updateClockOffset]
+    [anchorNowPlaying, evaluateStabilitySample, updateClockOffset]
   );
+  performHostSyncRef.current = performHostSync;
 
   const scheduleSyncBurst = useCallback(
     (delaysMs: number[], triggerRefresh = false) => {
@@ -479,13 +568,22 @@ export function App() {
       });
 
     const unsubscribe = client.subscribe({
-      onStatusChange: setConnStatus,
+      onStatusChange: (nextStatus) => {
+        setConnStatus(nextStatus);
+        if (nextStatus !== "connected") {
+          beginLyricsFreeze();
+        }
+      },
       onAuthExpired: () => {
         if (!cancelled) void handleAuthExpired(session);
       },
       onSnapshot: (snap) => {
         const prevTrack = snapshotRef.current?.nowPlaying.trackUri ?? null;
         const anchoredNp = anchorNowPlaying(snap.nowPlaying, snap.serverTimeMs);
+        if (anchoredNp.isPlaying && (!clockSyncRef.current || prevTrack !== anchoredNp.trackUri)) {
+          beginLyricsFreeze();
+        }
+        evaluateStabilitySample(anchoredNp);
         setSnapshot({ ...snap, nowPlaying: anchoredNp });
         const self = snap.members[session.memberId];
         if (self && self.role !== session.role) {
@@ -495,7 +593,7 @@ export function App() {
         }
         if (!clockSyncRef.current || prevTrack !== anchoredNp.trackUri) {
           lastBurstTrackRef.current = anchoredNp.trackUri;
-          scheduleSyncBurst([350, 1800, 3800], prevTrack !== null && prevTrack !== anchoredNp.trackUri);
+          scheduleSyncBurst([550, 1600, 3200], prevTrack !== null && prevTrack !== anchoredNp.trackUri);
         }
       },
       onNowPlaying: (np) => {
@@ -512,13 +610,17 @@ export function App() {
               ) >= 1000
             : false;
 
+        if ((trackChanged || resumed || jumped) && anchoredNp.isPlaying && !stabilityRef.current.awaitingStable) {
+          beginLyricsFreeze();
+        }
+        evaluateStabilitySample(anchoredNp);
         setSnapshot((prev) => (prev ? { ...prev, nowPlaying: anchoredNp } : prev));
 
         if (trackChanged) {
           lastBurstTrackRef.current = anchoredNp.trackUri;
-          scheduleSyncBurst([800, 2200, 4500], true);
+          scheduleSyncBurst([600, 1600, 3400], true);
         } else if (resumed || jumped) {
-          scheduleSyncBurst([750, 2100], true);
+          scheduleSyncBurst([550, 1500], true);
         }
       },
       onLyricsUpdated: (lyrics) =>
@@ -603,7 +705,9 @@ export function App() {
     session?.memberId,
     anchorNowPlaying,
     applyQueuePayload,
+    beginLyricsFreeze,
     clearSyncTimers,
+    evaluateStabilitySample,
     handleAuthExpired,
     performHostSync,
     scheduleSyncBurst,
@@ -701,49 +805,29 @@ export function App() {
 
   const handleEnqueue = useCallback(
     async (track: TrackResult) => {
-      if (!clientRef.current) return;
+      if (!clientRef.current || queuePendingRef.current) return;
       const curSnap = snapshotRef.current;
       const curSession = sessionRef.current;
       const privileged = curSession?.role === "host" || curSession?.role === "cohost";
-      const optimisticStatus =
+      const expectedStatus =
         curSnap?.permissions.requireApproval && !privileged ? "pending_approval" : "queued";
-      const optId = `opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-      const optimisticItem: QueueItem = {
-        id: optId,
-        trackUri: track.trackUri,
-        title: track.title,
-        artist: track.artist,
-        albumArtUrl: track.albumArtUrl,
-        durationMs: track.durationMs,
-        isExplicit: track.isExplicit,
-        addedBy: curSession?.memberId ?? "",
-        status: optimisticStatus,
-        skipVotes: [],
-        source: "openjam",
-        addedAt: Date.now() / 1000,
-      };
-
-      setSnapshot((prev) =>
-        prev
-          ? { ...prev, queue: normalizeQueueSegments([...prev.queue, optimisticItem]) }
-          : prev
-      );
-      showToast(
-        optimisticStatus === "pending_approval"
-          ? t("toastTrackPending")
-          : t("toastTrackQueued")
-      );
-
+      queuePendingRef.current = true;
+      setQueuePending(true);
       try {
         const res = await clientRef.current.addToQueue(track);
         applyQueuePayload(res.queue);
-      } catch (err) {
-        setSnapshot((prev) =>
-          prev ? { ...prev, queue: prev.queue.filter((i) => i.id !== optId) } : prev
+        showToast(
+          expectedStatus === "pending_approval"
+            ? t("toastTrackPending")
+            : t("toastTrackQueued")
         );
+      } catch (err) {
         showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
         throw err;
+      } finally {
+        queuePendingRef.current = false;
+        setQueuePending(false);
       }
     },
     [applyQueuePayload, showToast, t]
@@ -772,114 +856,77 @@ export function App() {
       action: "play" | "pause" | "next" | "prev" | "seek" | "volume",
       payload?: { positionMs?: number; volumePercent?: number }
     ) => {
-      if (!clientRef.current) return;
-      const prevNowPlaying = snapshotRef.current?.nowPlaying;
-      const now = Date.now();
+      if (!clientRef.current || playbackPendingRef.current) return;
+      playbackPendingRef.current = true;
+      setPlaybackPending(true);
 
-      setSnapshot((prev) => {
-        if (!prev) return prev;
-        const np = prev.nowPlaying;
-        let nextNp = np;
-        const anchorMs = np.syncedAtLocalMs ?? np.updatedAt;
-        if (action === "play") {
-          nextNp = { ...np, isPlaying: true, syncedAtLocalMs: now };
-        } else if (action === "pause") {
-          const elapsed = np.isPlaying ? Math.max(0, now - anchorMs) : 0;
-          const pausedPos =
-            np.durationMs > 0 ? Math.min(np.durationMs, np.positionMs + elapsed) : np.positionMs;
-          nextNp = {
-            ...np,
-            isPlaying: false,
-            positionMs: pausedPos,
-            syncedAtLocalMs: now,
-          };
-        } else if (action === "seek" && payload?.positionMs !== undefined) {
-          nextNp = { ...np, positionMs: payload.positionMs, syncedAtLocalMs: now };
-        } else if (action === "volume" && payload?.volumePercent !== undefined) {
-          nextNp = { ...np, volumePercent: payload.volumePercent };
-        } else if (action === "next") {
-          nextNp = { ...np, skipVotes: [] };
-        } else if (action === "prev") {
-          nextNp = { ...np, positionMs: 0, syncedAtLocalMs: now };
-        }
-        return { ...prev, nowPlaying: nextNp };
-      });
+      const affectsTimeline = action !== "volume";
+      if (affectsTimeline) {
+        beginLyricsFreeze();
+      }
 
       try {
         const res = await clientRef.current.playbackAction(action, payload);
         // Do not feed slow Spotify-API POST RTT into clockSyncRef; anchor with calibrated offset.
         if (res.nowPlaying && action !== "next" && action !== "prev") {
           const anchored = anchorNowPlaying(res.nowPlaying, res.serverTimeMs);
+          if (affectsTimeline) {
+            evaluateStabilitySample(anchored);
+          }
           setSnapshot((prev) => (prev ? { ...prev, nowPlaying: anchored } : prev));
         }
         if (action === "next" || action === "prev") {
-          scheduleSyncBurst([750, 2100, 4200], true);
+          scheduleSyncBurst([600, 1600, 3200], true);
         } else if (action === "seek" || action === "play") {
-          scheduleSyncBurst([700, 2000], true);
+          scheduleSyncBurst([550, 1400], true);
         }
       } catch (err) {
-        if (prevNowPlaying) {
-          setSnapshot((prev) => (prev ? { ...prev, nowPlaying: prevNowPlaying } : prev));
+        if (affectsTimeline) {
+          // Re-verify live server position so lyrics unfreeze cleanly on error.
+          scheduleSyncBurst([350, 1100], true);
         }
         showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+      } finally {
+        playbackPendingRef.current = false;
+        setPlaybackPending(false);
       }
     },
-    [anchorNowPlaying, scheduleSyncBurst, showToast, t]
+    [anchorNowPlaying, beginLyricsFreeze, evaluateStabilitySample, scheduleSyncBurst, showToast, t]
   );
 
   const handleVoteSkip = useCallback(async () => {
-    if (!clientRef.current) return;
-    const prevNowPlaying = snapshotRef.current?.nowPlaying;
-    const myId = sessionRef.current?.memberId;
-
-    if (myId) {
-      setSnapshot((prev) => {
-        if (!prev || prev.nowPlaying.skipVotes.includes(myId)) return prev;
-        return {
-          ...prev,
-          nowPlaying: {
-            ...prev.nowPlaying,
-            skipVotes: [...prev.nowPlaying.skipVotes, myId],
-          },
-        };
-      });
-    }
-
+    if (!clientRef.current || playbackPendingRef.current) return;
+    playbackPendingRef.current = true;
+    setPlaybackPending(true);
     try {
       const res = await clientRef.current.voteSkip();
       if (res.skipped) {
+        beginLyricsFreeze();
         showToast(t("toastSkipped"));
-        scheduleSyncBurst([750, 2100, 4200], true);
+        scheduleSyncBurst([600, 1600, 3200], true);
       }
     } catch (err) {
-      if (prevNowPlaying) {
-        setSnapshot((prev) => (prev ? { ...prev, nowPlaying: prevNowPlaying } : prev));
-      }
       showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+    } finally {
+      playbackPendingRef.current = false;
+      setPlaybackPending(false);
     }
-  }, [scheduleSyncBurst, showToast, t]);
+  }, [beginLyricsFreeze, scheduleSyncBurst, showToast, t]);
 
   const handleApprove = useCallback(
     async (itemId: string) => {
-      if (!clientRef.current || itemId.startsWith("opt-")) return;
-      const prevQueue = snapshotRef.current?.queue;
-      setSnapshot((prev) => {
-        if (!prev) return prev;
-        const updated = prev.queue.map((i) =>
-          i.id === itemId ? { ...i, status: "queued" as const } : i
-        );
-        return { ...prev, queue: normalizeQueueSegments(updated) };
-      });
-      showToast(t("toastTrackApproved"));
-
+      if (!clientRef.current || queuePendingRef.current || itemId.startsWith("opt-")) return;
+      queuePendingRef.current = true;
+      setQueuePending(true);
       try {
         const res = await clientRef.current.approveQueueItem(itemId);
         applyQueuePayload(res.queue);
+        showToast(t("toastTrackApproved"));
       } catch (err) {
-        if (prevQueue) {
-          setSnapshot((prev) => (prev ? { ...prev, queue: prevQueue } : prev));
-        }
         showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+      } finally {
+        queuePendingRef.current = false;
+        setQueuePending(false);
       }
     },
     [applyQueuePayload, showToast, t]
@@ -887,19 +934,17 @@ export function App() {
 
   const handleReject = useCallback(
     async (itemId: string) => {
-      if (!clientRef.current || itemId.startsWith("opt-")) return;
-      const prevQueue = snapshotRef.current?.queue;
-      setSnapshot((prev) =>
-        prev ? { ...prev, queue: prev.queue.filter((i) => i.id !== itemId) } : prev
-      );
+      if (!clientRef.current || queuePendingRef.current || itemId.startsWith("opt-")) return;
+      queuePendingRef.current = true;
+      setQueuePending(true);
       try {
         const res = await clientRef.current.updateQueueItem(itemId, "reject");
         applyQueuePayload(res.queue);
       } catch (err) {
-        if (prevQueue) {
-          setSnapshot((prev) => (prev ? { ...prev, queue: prevQueue } : prev));
-        }
         showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+      } finally {
+        queuePendingRef.current = false;
+        setQueuePending(false);
       }
     },
     [applyQueuePayload, showToast, t]
@@ -907,19 +952,17 @@ export function App() {
 
   const handleRemove = useCallback(
     async (itemId: string) => {
-      if (!clientRef.current || itemId.startsWith("opt-")) return;
-      const prevQueue = snapshotRef.current?.queue;
-      setSnapshot((prev) =>
-        prev ? { ...prev, queue: prev.queue.filter((i) => i.id !== itemId) } : prev
-      );
+      if (!clientRef.current || queuePendingRef.current || itemId.startsWith("opt-")) return;
+      queuePendingRef.current = true;
+      setQueuePending(true);
       try {
         const res = await clientRef.current.removeQueueItem(itemId);
         applyQueuePayload(res.queue);
       } catch (err) {
-        if (prevQueue) {
-          setSnapshot((prev) => (prev ? { ...prev, queue: prevQueue } : prev));
-        }
         showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+      } finally {
+        queuePendingRef.current = false;
+        setQueuePending(false);
       }
     },
     [applyQueuePayload, showToast, t]
@@ -927,30 +970,18 @@ export function App() {
 
   const handlePlayNext = useCallback(
     async (itemId: string) => {
-      if (!clientRef.current || itemId.startsWith("opt-")) return;
-      const prevQueue = snapshotRef.current?.queue;
-      setSnapshot((prev) => {
-        if (!prev) return prev;
-        const locked = prev.queue.filter((i) => i.status === "locked" || i.status === "dispatched");
-        const unlocked = prev.queue.filter((i) => i.status === "queued");
-        const pending = prev.queue.filter((i) => i.status === "pending_approval");
-        const idx = unlocked.findIndex((i) => i.id === itemId);
-        if (idx <= 0) return prev;
-        const nextUnlocked = [...unlocked];
-        const [moved] = nextUnlocked.splice(idx, 1);
-        nextUnlocked.unshift(moved);
-        return { ...prev, queue: [...locked, ...nextUnlocked, ...pending] };
-      });
-      showToast(t("toastTrackMovedNext"));
-
+      if (!clientRef.current || queuePendingRef.current || itemId.startsWith("opt-")) return;
+      queuePendingRef.current = true;
+      setQueuePending(true);
       try {
         const res = await clientRef.current.updateQueueItem(itemId, "play_next");
         applyQueuePayload(res.queue);
+        showToast(t("toastTrackMovedNext"));
       } catch (err) {
-        if (prevQueue) {
-          setSnapshot((prev) => (prev ? { ...prev, queue: prevQueue } : prev));
-        }
         showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+      } finally {
+        queuePendingRef.current = false;
+        setQueuePending(false);
       }
     },
     [applyQueuePayload, showToast, t]
@@ -958,84 +989,44 @@ export function App() {
 
   const handleMove = useCallback(
     async (itemId: string, targetIndex: number) => {
-      if (!clientRef.current || itemId.startsWith("opt-")) return;
-      const prevQueue = snapshotRef.current?.queue;
-      setSnapshot((prev) => {
-        if (!prev) return prev;
-        const locked = prev.queue.filter((i) => i.status === "locked" || i.status === "dispatched");
-        const unlocked = prev.queue.filter((i) => i.status === "queued");
-        const pending = prev.queue.filter((i) => i.status === "pending_approval");
-        const idx = unlocked.findIndex((i) => i.id === itemId);
-        if (idx < 0) return prev;
-        const clamped = Math.max(0, Math.min(unlocked.length - 1, targetIndex));
-        if (clamped === idx) return prev;
-        const nextUnlocked = [...unlocked];
-        const [moved] = nextUnlocked.splice(idx, 1);
-        nextUnlocked.splice(clamped, 0, moved);
-        return { ...prev, queue: [...locked, ...nextUnlocked, ...pending] };
-      });
-
+      if (!clientRef.current || queuePendingRef.current || itemId.startsWith("opt-")) return;
+      queuePendingRef.current = true;
+      setQueuePending(true);
       try {
         const res = await clientRef.current.updateQueueItem(itemId, "move", targetIndex);
         applyQueuePayload(res.queue);
       } catch (err) {
-        if (prevQueue) {
-          setSnapshot((prev) => (prev ? { ...prev, queue: prevQueue } : prev));
-        }
         showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+      } finally {
+        queuePendingRef.current = false;
+        setQueuePending(false);
       }
     },
     [applyQueuePayload, showToast, t]
   );
 
   const handleClearQueue = useCallback(async () => {
-    if (!clientRef.current) return;
-    const prevQueue = snapshotRef.current?.queue;
-    setSnapshot((prev) =>
-      prev
-        ? {
-            ...prev,
-            queue: prev.queue.filter((i) => i.status !== "queued"),
-          }
-        : prev
-    );
-    showToast(t("toastQueueCleared"));
-
+    if (!clientRef.current || queuePendingRef.current) return;
+    queuePendingRef.current = true;
+    setQueuePending(true);
     try {
       const res = await clientRef.current.clearQueue(false);
       applyQueuePayload(res.queue);
+      showToast(t("toastQueueCleared"));
     } catch (err) {
-      if (prevQueue) {
-        setSnapshot((prev) => (prev ? { ...prev, queue: prevQueue } : prev));
-      }
       showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
+    } finally {
+      queuePendingRef.current = false;
+      setQueuePending(false);
     }
   }, [applyQueuePayload, showToast, t]);
 
   const handleReorder = useCallback(
     async (orderedIds: string[]) => {
-      if (!clientRef.current) return;
-      const prevQueue = snapshotRef.current?.queue;
+      if (!clientRef.current || queuePendingRef.current) return;
       const baseRevision = snapshotRef.current?.queueRevision;
-
-      setSnapshot((prev) => {
-        if (!prev) return prev;
-        const byId = new Map(prev.queue.map((i) => [i.id, i]));
-        const seen = new Set<string>();
-        const ordered: QueueItem[] = [];
-        for (const id of orderedIds) {
-          const item = byId.get(id);
-          if (item && !seen.has(id)) {
-            ordered.push(item);
-            seen.add(id);
-          }
-        }
-        for (const item of prev.queue) {
-          if (!seen.has(item.id)) ordered.push(item);
-        }
-        return { ...prev, queue: normalizeQueueSegments(ordered) };
-      });
-
+      queuePendingRef.current = true;
+      setQueuePending(true);
       try {
         const res = await clientRef.current.reorderQueue(orderedIds, baseRevision);
         applyQueuePayload(res);
@@ -1053,17 +1044,15 @@ export function App() {
                   }
                 : prev
             );
-          } else if (prevQueue) {
-            setSnapshot((prev) => (prev ? { ...prev, queue: prevQueue } : prev));
           }
           showToast(t("errQueueConflict"));
         } else {
-          if (prevQueue) {
-            setSnapshot((prev) => (prev ? { ...prev, queue: prevQueue } : prev));
-          }
           showToast(err instanceof ApiError ? err.message : t("errActionFailed"));
         }
         throw err;
+      } finally {
+        queuePendingRef.current = false;
+        setQueuePending(false);
       }
     },
     [applyQueuePayload, showToast, t]
@@ -1337,6 +1326,8 @@ export function App() {
                       activeMode={effectiveDockMode}
                       upNextCount={upNextCount}
                       compact={isCompactHeight}
+                      actionLocked={playbackPending || connStatus !== "connected"}
+                      frozen={lyricsFrozen}
                       onToggleMode={handleToggleMode}
                       onOpenAirplay={() => setHostDrawerOpen(true)}
                       onPlaybackAction={handlePlaybackAction}
@@ -1363,6 +1354,7 @@ export function App() {
                           memberId={session.memberId}
                           nowPlayingUri={snapshot.nowPlaying.trackUri}
                           isMuted={isMuted}
+                          actionsLocked={queuePending || connStatus !== "connected"}
                           onSearch={handleSearch}
                           onEnqueue={handleEnqueue}
                           onApprove={handleApprove}
@@ -1387,6 +1379,8 @@ export function App() {
                           lyrics={snapshot.lyrics ?? null}
                           role={session.role}
                           offsetMs={effectiveLyricsOffsetMs}
+                          frozen={lyricsFrozen}
+                          seekLocked={playbackPending || connStatus !== "connected"}
                           onSeek={
                             isPrivileged
                               ? (positionMs) => {
@@ -1431,6 +1425,8 @@ export function App() {
                           lyrics={snapshot.lyrics ?? null}
                           role={session.role}
                           offsetMs={effectiveLyricsOffsetMs}
+                          frozen={lyricsFrozen}
+                          seekLocked={playbackPending || connStatus !== "connected"}
                           onTapLyrics={revealLyricsControls}
                           onSeek={
                             isPrivileged
@@ -1462,6 +1458,7 @@ export function App() {
                           memberId={session.memberId}
                           nowPlayingUri={snapshot.nowPlaying.trackUri}
                           isMuted={isMuted}
+                          actionsLocked={queuePending || connStatus !== "connected"}
                           onSearch={handleSearch}
                           onEnqueue={handleEnqueue}
                           onApprove={handleApprove}
@@ -1488,6 +1485,8 @@ export function App() {
                     activeMode={effectiveDockMode}
                     upNextCount={upNextCount}
                     hideUpperControls={hideUpperControls}
+                    actionLocked={playbackPending || connStatus !== "connected"}
+                    frozen={lyricsFrozen}
                     onUserInteract={
                       activeMode === "lyrics" ? revealLyricsControls : undefined
                     }

@@ -29,6 +29,10 @@ interface PlayerDockProps {
   compact?: boolean;
   /** When true (auto-hidden while reading lyrics on portrait mobile), collapses scrubber/transport/volume while keeping the bottom 3-icon bar stationary. */
   hideUpperControls?: boolean;
+  /** Locks and grays out playback controls while waiting for a server response or when disconnected. */
+  actionLocked?: boolean;
+  /** Freezes local scrubber progression until server timestamps stabilize. */
+  frozen?: boolean;
   onUserInteract?: () => void;
   onToggleMode: (mode: "lyrics" | "queue") => void;
   onOpenAirplay: () => void;
@@ -52,6 +56,7 @@ interface PlaybackScrubberProps {
   isPlaying: boolean;
   updatedAt: number;
   disabled: boolean;
+  frozen?: boolean;
   onSeek: (targetMs: number) => void;
   onInteract?: () => void;
 }
@@ -62,16 +67,12 @@ const PlaybackScrubber = memo(function PlaybackScrubber({
   isPlaying,
   updatedAt,
   disabled,
+  frozen = false,
   onSeek,
   onInteract,
 }: PlaybackScrubberProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const draggingRef = useRef<number | null>(null);
-  const optimisticSeekRef = useRef<{
-    targetMs: number;
-    baseUpdatedAt: number;
-    expiresAt: number;
-  } | null>(null);
   const [displaySec, setDisplaySec] = useState(() => Math.floor(positionMs / 1000));
 
   const syncDom = (ms: number) => {
@@ -88,24 +89,13 @@ const PlaybackScrubber = memo(function PlaybackScrubber({
   };
 
   useEffect(() => {
-    if (
-      optimisticSeekRef.current &&
-      updatedAt > optimisticSeekRef.current.baseUpdatedAt
-    ) {
-      optimisticSeekRef.current = null;
+    // Freeze local scrubber motion while awaiting server confirmation / timestamp stability
+    if (frozen) {
+      return;
     }
-  }, [updatedAt]);
 
-  useEffect(() => {
     const computeCurrentMs = () => {
       if (draggingRef.current !== null) return draggingRef.current;
-      const opt = optimisticSeekRef.current;
-      if (opt) {
-        if (Date.now() < opt.expiresAt) {
-          return opt.targetMs;
-        }
-        optimisticSeekRef.current = null;
-      }
       if (!isPlaying || durationMs <= 0) return positionMs;
       const elapsed = Math.max(0, Date.now() - updatedAt);
       return Math.min(durationMs, positionMs + elapsed);
@@ -126,18 +116,13 @@ const PlaybackScrubber = memo(function PlaybackScrubber({
     };
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [isPlaying, positionMs, durationMs, updatedAt]);
+  }, [frozen, isPlaying, positionMs, durationMs, updatedAt]);
 
   const commitSeek = () => {
     if (draggingRef.current === null) return;
     const target = draggingRef.current;
     draggingRef.current = null;
-    optimisticSeekRef.current = {
-      targetMs: target,
-      baseUpdatedAt: updatedAt,
-      expiresAt: Date.now() + 1400,
-    };
-    syncDom(target);
+    if (disabled) return;
     onSeek(target);
   };
 
@@ -188,6 +173,8 @@ export const PlayerDock = memo(function PlayerDock({
   upNextCount,
   compact = false,
   hideUpperControls = false,
+  actionLocked = false,
+  frozen = false,
   onUserInteract,
   onToggleMode,
   onOpenAirplay,
@@ -219,7 +206,7 @@ export const PlayerDock = memo(function PlayerDock({
     1,
     Math.ceil(Math.max(1, activeMemberCount) * permissions.voteSkipRatio)
   );
-  const canAdjustVolume = isPrivileged || permissions.allowGuestVolume;
+  const canAdjustVolume = (isPrivileged || permissions.allowGuestVolume) && !actionLocked;
 
   return (
     <div className="w-full shrink-0" onPointerDownCapture={onUserInteract}>
@@ -241,7 +228,8 @@ export const PlayerDock = memo(function PlayerDock({
                 durationMs={nowPlaying.durationMs}
                 isPlaying={nowPlaying.isPlaying}
                 updatedAt={nowPlaying.syncedAtLocalMs ?? nowPlaying.updatedAt}
-                disabled={!isPrivileged || !hasTrack}
+                disabled={!isPrivileged || !hasTrack || actionLocked}
+                frozen={frozen}
                 onSeek={(targetMs) => void onPlaybackAction("seek", { positionMs: targetMs })}
                 onInteract={onUserInteract}
               />
@@ -260,9 +248,10 @@ export const PlayerDock = memo(function PlayerDock({
                   >
                     <button
                       type="button"
+                      disabled={actionLocked}
                       onClick={() => void onPlaybackAction("prev")}
                       aria-label="Previous"
-                      className={`flex items-center justify-center rounded-full text-white transition active:scale-90 hover:bg-white/10 ${
+                      className={`flex items-center justify-center rounded-full text-white transition active:scale-90 hover:bg-white/10 disabled:pointer-events-none disabled:opacity-35 ${
                         compact ? "h-10 w-10" : "h-12 w-12"
                       }`}
                     >
@@ -270,11 +259,12 @@ export const PlayerDock = memo(function PlayerDock({
                     </button>
                     <button
                       type="button"
+                      disabled={actionLocked}
                       onClick={() =>
                         void onPlaybackAction(nowPlaying.isPlaying ? "pause" : "play")
                       }
                       aria-label={nowPlaying.isPlaying ? "Pause" : "Play"}
-                      className={`flex items-center justify-center rounded-full text-white transition active:scale-90 hover:bg-white/10 ${
+                      className={`flex items-center justify-center rounded-full text-white transition active:scale-90 hover:bg-white/10 disabled:pointer-events-none disabled:opacity-35 ${
                         compact ? "h-11 w-11" : "h-14 w-14"
                       }`}
                     >
@@ -288,9 +278,10 @@ export const PlayerDock = memo(function PlayerDock({
                     </button>
                     <button
                       type="button"
+                      disabled={actionLocked}
                       onClick={() => void onPlaybackAction("next")}
                       aria-label="Next"
-                      className={`flex items-center justify-center rounded-full text-white transition active:scale-90 hover:bg-white/10 ${
+                      className={`flex items-center justify-center rounded-full text-white transition active:scale-90 hover:bg-white/10 disabled:pointer-events-none disabled:opacity-35 ${
                         compact ? "h-10 w-10" : "h-12 w-12"
                       }`}
                     >
@@ -301,7 +292,7 @@ export const PlayerDock = memo(function PlayerDock({
                   <button
                     type="button"
                     onClick={() => void onPlaybackAction("next")}
-                    disabled={!hasTrack}
+                    disabled={!hasTrack || actionLocked}
                     className={`inline-flex items-center gap-2.5 rounded-full bg-white/[0.18] font-semibold text-white backdrop-blur-md transition hover:bg-white/[0.26] active:scale-95 disabled:opacity-45 ${
                       compact ? "h-9 px-5 text-xs" : "h-12 px-7 text-[15px]"
                     }`}
@@ -313,7 +304,7 @@ export const PlayerDock = memo(function PlayerDock({
                   <button
                     type="button"
                     onClick={() => void onVoteSkip()}
-                    disabled={!hasTrack || hasVoted}
+                    disabled={!hasTrack || hasVoted || actionLocked}
                     className={`tabular-nums inline-flex items-center gap-2.5 rounded-full font-semibold backdrop-blur-md transition active:scale-95 disabled:cursor-default ${
                       compact ? "h-9 px-5 text-xs" : "h-12 px-7 text-[15px]"
                     } ${

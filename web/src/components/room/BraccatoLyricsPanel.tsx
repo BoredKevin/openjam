@@ -16,6 +16,10 @@ interface BraccatoLyricsPanelProps {
   lyrics: LyricsState | null;
   role: Role;
   offsetMs: number;
+  /** Freezes local lyric movement while awaiting server confirmation / aligned timestamps. */
+  frozen?: boolean;
+  /** Disables clicking lyrics to seek while a playback action is in flight or offline. */
+  seekLocked?: boolean;
   onSeek?: (positionMs: number) => void;
   onTapLyrics?: () => void;
 }
@@ -116,6 +120,8 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
   lyrics,
   role,
   offsetMs,
+  frozen = false,
+  seekLocked = false,
   onSeek,
   onTapLyrics,
 }: BraccatoLyricsPanelProps) {
@@ -131,12 +137,16 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
   const offsetMsRef = useRef(offsetMs);
   const onSeekRef = useRef(onSeek);
   const isPrivilegedRef = useRef(isPrivileged);
+  const frozenRef = useRef(frozen);
+  const seekLockedRef = useRef(seekLocked);
   const prevLyricsRef = useRef<Lyric[] | null>(null);
 
   nowPlayingRef.current = nowPlaying;
   offsetMsRef.current = offsetMs;
   onSeekRef.current = onSeek;
   isPrivilegedRef.current = isPrivileged;
+  frozenRef.current = frozen;
+  seekLockedRef.current = seekLocked;
 
   const userScrollActiveUntilRef = useRef<number>(0);
 
@@ -227,7 +237,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
           const target = lyricsElementRef.current;
           if (!target) return;
           target.currentTime = computeTimeSec();
-          target.playing = nowPlayingRef.current.isPlaying;
+          target.playing = !frozenRef.current && nowPlayingRef.current.isPlaying;
         };
         snapToLive();
         postLoadRaf = window.requestAnimationFrame(snapToLive);
@@ -287,14 +297,27 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
       syncNow();
     };
 
-    if (nowPlaying.isPlaying && !document.hidden) {
+    const freezeInPlace = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      const target = lyricsElementRef.current;
+      if (target) {
+        target.playing = false;
+      }
+    };
+
+    if (frozen) {
+      freezeInPlace();
+    } else if (nowPlaying.isPlaying && !document.hidden) {
       start();
     } else {
       stop();
     }
 
     const onVisibility = () => {
-      if (document.hidden) stop();
+      if (document.hidden || frozenRef.current) freezeInPlace();
       else if (nowPlayingRef.current.isPlaying) start();
     };
     document.addEventListener("visibilitychange", onVisibility);
@@ -303,7 +326,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
     let ro: ResizeObserver | null = null;
     if (el && typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(() => {
-        if (el.offsetParent !== null) {
+        if (el.offsetParent !== null && !frozenRef.current) {
           syncNow();
         }
       });
@@ -318,6 +341,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
   }, [
     hasSyncedLyrics,
     parsedLyrics,
+    frozen,
     nowPlaying.isPlaying,
     nowPlaying.positionMs,
     nowPlaying.durationMs,
@@ -332,7 +356,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
 
     const handleLineClick = (event: Event) => {
       setAutoscrollPaused(false);
-      if (!isPrivilegedRef.current || !onSeekRef.current) return;
+      if (!isPrivilegedRef.current || !onSeekRef.current || seekLockedRef.current) return;
       const detail = (event as CustomEvent<{ timeS?: number }>).detail;
       if (typeof detail?.timeS === "number") {
         const targetMs = Math.max(0, Math.round(detail.timeS * 1000 + offsetMsRef.current));
@@ -471,7 +495,7 @@ export const BraccatoLyricsPanel = memo(function BraccatoLyricsPanel({
                 ref={lyricsElementRef}
                 className={`lyrics-scroll-auto block h-full w-full select-none overflow-y-auto ${
                   isScrolling ? "is-scrolling" : ""
-                } ${isPrivileged ? "cursor-pointer" : "cursor-default"}`}
+                } ${isPrivileged && !seekLocked ? "cursor-pointer" : "cursor-default"}`}
                 style={{
                   display: "block",
                   height: "100%",

@@ -31,6 +31,8 @@ interface QueueDrawerProps {
   memberId: string;
   nowPlayingUri: string | null;
   isMuted?: boolean;
+  /** Locks and grays out queue mutation controls while awaiting a server response. */
+  actionsLocked?: boolean;
   onSearch: (query: string, signal?: AbortSignal) => Promise<TrackResult[]>;
   onEnqueue: (track: TrackResult) => Promise<void>;
   onApprove: (itemId: string) => Promise<void>;
@@ -240,6 +242,7 @@ export const QueueDrawer = memo(function QueueDrawer({
   memberId,
   nowPlayingUri,
   isMuted = false,
+  actionsLocked = false,
   onSearch,
   onEnqueue,
   onApprove,
@@ -451,7 +454,12 @@ export const QueueDrawer = memo(function QueueDrawer({
   const isSearchingMode = Boolean(query.trim());
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col">
+    <div
+      className={`flex h-full min-h-0 flex-1 flex-col transition-opacity ${
+        actionsLocked ? "pointer-events-none opacity-60" : ""
+      }`}
+      aria-busy={actionsLocked || undefined}
+    >
       {/* Inline Apple Music-style Search Bar right at the top of Queue */}
       <div className="mb-3 shrink-0">
         <div
