@@ -8,22 +8,28 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/BoredKevin/openjam/gui"
 	"github.com/BoredKevin/openjam/internal/app"
 	"github.com/BoredKevin/openjam/internal/core"
 	"github.com/BoredKevin/openjam/internal/tunnel"
 	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/events"
 )
 
 type desktopState struct {
-	mu           sync.Mutex
-	tunnelStatus string // "connecting", "connected", "error"
-	tunnelMsg    string
-	tunnelErr    string
-	cancelTunnel context.CancelFunc
+	mu             sync.Mutex
+	tunnelStatus   string // "prewarming", "propagating", "waiting_for_spotify", "registering", "connected", "error"
+	tunnelMsg      string
+	tunnelErr      string
+	spotifyChecked bool
+	spotifyErr     string
+	registering    bool
+	cancelTunnel   context.CancelFunc
 }
 
 func runDesktopOrCLI() int {
@@ -44,20 +50,30 @@ func runDesktopOrCLI() int {
 	}
 	defer rt.Stop()
 
+	webviewDataDir := filepath.Join(core.DefaultConfigDir(), "webview2")
+	_ = os.MkdirAll(webviewDataDir, 0o700)
+
 	ds := &desktopState{
-		tunnelStatus: "connecting",
-		tunnelMsg:    "Starting Cloudflare Quick Tunnel...",
+		tunnelStatus: "prewarming",
+		tunnelMsg:    "Pre-warming Cloudflare Quick Tunnel...",
 	}
 
+	// Register the room code on jam.bkev.in using the pre-warmed (and 1.1.1.1-verified) tunnel.
+	// Only invoked once Spotify is connected (or when the user manually clicks Retry).
 	startTunnel := func() {
 		ds.mu.Lock()
+		if ds.registering {
+			ds.mu.Unlock()
+			return
+		}
 		if ds.cancelTunnel != nil {
 			ds.cancelTunnel()
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		ds.cancelTunnel = cancel
-		ds.tunnelStatus = "connecting"
-		ds.tunnelMsg = "Connecting Cloudflare Quick Tunnel..."
+		ds.registering = true
+		ds.tunnelStatus = "registering"
+		ds.tunnelMsg = "Registering room code on jam.bkev.in..."
 		ds.tunnelErr = ""
 		ds.mu.Unlock()
 
@@ -65,9 +81,11 @@ func runDesktopOrCLI() int {
 			reg, err := rt.Tunnel.Start(ctx)
 			ds.mu.Lock()
 			defer ds.mu.Unlock()
+			ds.registering = false
 			if err != nil {
 				ds.tunnelStatus = "error"
 				ds.tunnelErr = err.Error()
+				ds.tunnelMsg = "Tunnel error (local still active)"
 				rt.Logger.Error("tunnel startup failed", "err", err)
 				return
 			}
@@ -77,6 +95,41 @@ func runDesktopOrCLI() int {
 			ds.tunnelErr = ""
 			rt.Logger.Info("room online", "code", reg.Code, "tunnelUrl", reg.TunnelURL)
 		}()
+	}
+
+	ensureTunnelRegistered := func() {
+		if rt.State.RoomCode() != "" {
+			return
+		}
+		if rt.Spotify != nil && !rt.Spotify.IsConnected() {
+			return
+		}
+		startTunnel()
+	}
+
+	captureWebViewSession := func() (int, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		n, err := app.ImportWebView2Cookies(ctx, webviewDataDir)
+		if err != nil {
+			return 0, err
+		}
+		if rt.Spotify != nil {
+			rt.Spotify.Stop()
+			if err := rt.Spotify.Start(context.Background(), "", ""); err != nil {
+				ds.mu.Lock()
+				ds.spotifyChecked = true
+				ds.spotifyErr = err.Error()
+				ds.mu.Unlock()
+				return n, err
+			}
+		}
+		ds.mu.Lock()
+		ds.spotifyChecked = true
+		ds.spotifyErr = ""
+		ds.mu.Unlock()
+		ensureTunnelRegistered()
+		return n, nil
 	}
 
 	var wailsApp *application.App
@@ -89,21 +142,32 @@ func runDesktopOrCLI() int {
 			win.Focus()
 			return
 		}
-		wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
+		win := wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
 			Name:             "spotify-login",
-			Title:            "Sign in to Spotify — OpenJam",
+			Title:            "Sign in to Spotify — Close window when done",
 			Width:            520,
 			Height:           720,
 			URL:              "https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F",
 			BackgroundColour: application.NewRGB(17, 18, 20),
 		})
+		win.OnWindowEvent(events.Common.WindowClosing, func(_ *application.WindowEvent) {
+			go func() {
+				// Give WebView2 a brief moment to flush its SQLite Cookies WAL.
+				time.Sleep(450 * time.Millisecond)
+				if n, err := captureWebViewSession(); err == nil {
+					rt.Logger.Info("captured Spotify session from WebView2", "cookies", n)
+				} else {
+					rt.Logger.Info("no Spotify cookies captured on login window close", "err", err)
+				}
+			}()
+		})
 	}
 
-	mux := buildDesktopMux(rt, ds, startTunnel, func(url string) {
+	mux := buildDesktopMux(rt, ds, startTunnel, ensureTunnelRegistered, func(url string) {
 		if wailsApp != nil {
 			_ = wailsApp.Browser.OpenURL(url)
 		}
-	}, openLoginWebview)
+	}, openLoginWebview, captureWebViewSession)
 
 	wailsApp = application.New(application.Options{
 		Name:        "OpenJam",
@@ -115,6 +179,7 @@ func runDesktopOrCLI() int {
 		},
 		Windows: application.WindowsOptions{
 			DisableQuitOnLastWindowClosed: true,
+			WebviewUserDataPath:           webviewDataDir,
 		},
 	})
 
@@ -127,10 +192,10 @@ func runDesktopOrCLI() int {
 		wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
 			Name:             "main",
 			Title:            "OpenJam Host",
-			Width:            380,
-			Height:           540,
-			MinWidth:         340,
-			MinHeight:        420,
+			Width:            400,
+			Height:           580,
+			MinWidth:         350,
+			MinHeight:        440,
 			URL:              "/",
 			BackgroundColour: application.NewRGB(17, 18, 20),
 		})
@@ -157,16 +222,33 @@ func runDesktopOrCLI() int {
 	})
 	tray.SetMenu(menu)
 
-	// Open the minimal window immediately and start the tunnel in the background
-	// so the UI is visible right away and never exits on transient tunnel errors.
+	// Open the minimal window immediately and pre-warm cloudflared + 1.1.1.1 propagation
+	// silently in the background. Broker registration waits until Spotify is connected.
 	showOrCreateWindow()
-	startTunnel()
+	rt.Tunnel.Prewarm(context.Background())
+
 	if rt.Spotify != nil {
 		go func() {
-			if err := rt.Spotify.Start(context.Background(), rt.Opts.SpDC, rt.Opts.SpT); err != nil {
-				rt.Logger.Info("spotify not connected yet", "err", err)
+			err := rt.Spotify.Start(context.Background(), rt.Opts.SpDC, rt.Opts.SpT)
+			ds.mu.Lock()
+			ds.spotifyChecked = true
+			if err != nil {
+				ds.spotifyErr = err.Error()
+			} else {
+				ds.spotifyErr = ""
 			}
+			ds.mu.Unlock()
+			if err != nil {
+				rt.Logger.Info("spotify not connected yet", "err", err)
+				return
+			}
+			ensureTunnelRegistered()
 		}()
+	} else {
+		ds.mu.Lock()
+		ds.spotifyChecked = true
+		ds.mu.Unlock()
+		startTunnel()
 	}
 
 	if err := wailsApp.Run(); err != nil {
@@ -176,9 +258,61 @@ func runDesktopOrCLI() int {
 	return 0
 }
 
+func computeTunnelDisplay(rt *app.Runtime, ds *desktopState) (status, msg, errStr string) {
+	ds.mu.Lock()
+	s, m, e, registering := ds.tunnelStatus, ds.tunnelMsg, ds.tunnelErr, ds.registering
+	ds.mu.Unlock()
+
+	if rt.State.RoomCode() != "" || s == "connected" {
+		return "connected", "Online", ""
+	}
+	if s == "error" && e != "" {
+		return "error", "Tunnel error (local still active)", e
+	}
+	if registering {
+		return "registering", "Registering room code on jam.bkev.in...", ""
+	}
+
+	phase, phaseErr := rt.Tunnel.Phase()
+	spConnected := rt.Spotify == nil || rt.Spotify.IsConnected()
+	switch phase {
+	case tunnel.PhasePrewarming:
+		return "prewarming", "Starting Cloudflare Quick Tunnel...", ""
+	case tunnel.PhasePropagating:
+		return "propagating", "Verifying Cloudflare edge via 1.1.1.1...", ""
+	case tunnel.PhaseReady:
+		if !spConnected {
+			return "waiting_for_spotify", "Tunnel ready — connect Spotify to go live", ""
+		}
+		return "registering", "Tunnel ready — registering room...", ""
+	case tunnel.PhaseRegistering:
+		return "registering", "Registering room code on jam.bkev.in...", ""
+	case tunnel.PhaseConnected:
+		return "connected", "Online", ""
+	case tunnel.PhaseError:
+		if phaseErr == "" {
+			phaseErr = e
+		}
+		return "error", "Tunnel error (local still active)", phaseErr
+	default:
+		if !spConnected {
+			return "waiting_for_spotify", "Connect Spotify to start room", ""
+		}
+		return s, m, e
+	}
+}
+
 // buildDesktopMux serves gui/index.html and loopback-only /_desktop/* control routes
 // that are never exposed through the public cloudflared tunnel.
-func buildDesktopMux(rt *app.Runtime, ds *desktopState, retryTunnel func(), openURL func(string), openLoginWebview func()) http.Handler {
+func buildDesktopMux(
+	rt *app.Runtime,
+	ds *desktopState,
+	retryTunnel func(),
+	ensureTunnelRegistered func(),
+	openURL func(string),
+	openLoginWebview func(),
+	captureWebViewSession func() (int, error),
+) http.Handler {
 	mux := http.NewServeMux()
 
 	writeJSON := func(w http.ResponseWriter, status int, v any) {
@@ -198,16 +332,22 @@ func buildDesktopMux(rt *app.Runtime, ds *desktopState, retryTunnel func(), open
 	})
 
 	mux.HandleFunc("GET /_desktop/status", func(w http.ResponseWriter, _ *http.Request) {
+		tStatus, tMsg, tErr := computeTunnelDisplay(rt, ds)
 		ds.mu.Lock()
-		tStatus, tMsg, tErr := ds.tunnelStatus, ds.tunnelMsg, ds.tunnelErr
+		spChecked, spErr := ds.spotifyChecked, ds.spotifyErr
 		ds.mu.Unlock()
+		spConnected := rt.Spotify != nil && rt.Spotify.IsConnected()
+
 		writeJSON(w, http.StatusOK, map[string]any{
 			"roomCode":         rt.State.RoomCode(),
 			"hostPin":          rt.State.HostPin(),
 			"tunnelStatus":     tStatus,
 			"tunnelMessage":    tMsg,
 			"tunnelError":      tErr,
-			"spotifyConnected": rt.Spotify != nil && rt.Spotify.IsConnected(),
+			"spotifyConnected": spConnected,
+			"spotifyChecked":   spChecked,
+			"spotifyError":     spErr,
+			"needsSpotifyAuth": spChecked && !spConnected,
 			"snapshot":         rt.State.Snapshot(nil),
 		})
 	})
@@ -242,8 +382,14 @@ func buildDesktopMux(rt *app.Runtime, ds *desktopState, retryTunnel func(), open
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
 			return
 		}
+		if body.Action == "previous" {
+			body.Action = "prev"
+		}
 		if rt.Spotify != nil {
-			_ = rt.Spotify.PlaybackAction(r.Context(), body.Action, body.Value)
+			if err := rt.Spotify.PlaybackAction(r.Context(), body.Action, body.Value); err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
@@ -324,9 +470,13 @@ func buildDesktopMux(rt *app.Runtime, ds *desktopState, retryTunnel func(), open
 				return
 			}
 		}
+		ds.mu.Lock()
+		ds.spotifyChecked = true
+		ds.spotifyErr = ""
+		ds.mu.Unlock()
+		ensureTunnelRegistered()
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
-
 
 	mux.HandleFunc("POST /_desktop/device", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -352,8 +502,22 @@ func buildDesktopMux(rt *app.Runtime, ds *desktopState, retryTunnel func(), open
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 
+	mux.HandleFunc("POST /_desktop/auth/capture-webview", func(w http.ResponseWriter, _ *http.Request) {
+		n, err := captureWebViewSession()
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": n})
+	})
+
 	mux.HandleFunc("POST /_desktop/auth/import", func(w http.ResponseWriter, r *http.Request) {
-		n, err := app.ImportBrowserCookies(r.Context(), "", "")
+		var body struct {
+			Browser string `json:"browser"`
+			Profile string `json:"profile"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		n, err := app.ImportBrowserCookies(r.Context(), strings.TrimSpace(body.Browser), strings.TrimSpace(body.Profile))
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
@@ -365,6 +529,11 @@ func buildDesktopMux(rt *app.Runtime, ds *desktopState, retryTunnel func(), open
 				return
 			}
 		}
+		ds.mu.Lock()
+		ds.spotifyChecked = true
+		ds.spotifyErr = ""
+		ds.mu.Unlock()
+		ensureTunnelRegistered()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": n})
 	})
 

@@ -64,3 +64,38 @@ func TestBrokerRetryOnHealthPropagation(t *testing.T) {
 		t.Fatalf("unexpected registration result: %+v attempts=%d", reg, attempts.Load())
 	}
 }
+
+func TestWaitForPropagationSucceedsAfterTransientFailures(t *testing.T) {
+	var probes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/health" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if probes.Add(1) < 3 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"app":"openjam","ok":true}`))
+	}))
+	defer srv.Close()
+
+	origTimeout, origInterval := propagationTimeout, propagationInterval
+	propagationTimeout = 2 * time.Second
+	propagationInterval = 10 * time.Millisecond
+	defer func() {
+		propagationTimeout = origTimeout
+		propagationInterval = origInterval
+	}()
+
+	m := NewManager(8000, "https://jam.bkev.in", t.TempDir(), nil)
+	m.probeClient = srv.Client()
+
+	if err := m.waitForPropagation(context.Background(), srv.URL); err != nil {
+		t.Fatalf("expected propagation to succeed, got %v", err)
+	}
+	if probes.Load() != 3 {
+		t.Fatalf("expected 3 probes, got %d", probes.Load())
+	}
+}

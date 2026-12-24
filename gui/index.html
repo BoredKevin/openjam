@@ -9,12 +9,14 @@
       color-scheme: dark;
       --bg: #111214;
       --card: #1a1c20;
+      --card-elev: #202329;
       --border: #2a2d34;
       --text: #f3f4f6;
       --muted: #9ca3af;
       --ok: #34c759;
       --warn: #f59e0b;
       --err: #ef4444;
+      --accent: #1db954;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -43,6 +45,14 @@
       padding: 10px;
       margin-bottom: 8px;
     }
+    .np-row { display: flex; gap: 10px; align-items: center; }
+    .np-art {
+      width: 48px; height: 48px; border-radius: 7px;
+      background: #25282e; object-fit: cover; flex-shrink: 0;
+      display: flex; align-items: center; justify-content: center;
+      color: var(--muted); font-size: 18px;
+    }
+    .np-meta { min-width: 0; flex: 1; }
     .np-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .np-artist { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
     .controls { display: flex; gap: 6px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
@@ -54,8 +64,12 @@
       padding: 5px 10px;
       font-size: 12px;
       cursor: pointer;
+      transition: background 0.12s ease, opacity 0.12s ease;
     }
     button:hover { background: #2f333b; }
+    button:disabled { opacity: 0.55; cursor: default; }
+    button.primary { background: var(--accent); color: #051b0d; border-color: #169c46; font-weight: 600; }
+    button.primary:hover { background: #22c55e; }
     button.danger { color: #fca5a5; border-color: #7f1d1d; }
     select, input[type="password"], input[type="text"] {
       width: 100%;
@@ -75,8 +89,33 @@
     .logs { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--muted); max-height: 150px; overflow: auto; white-space: pre-wrap; user-select: text; margin-top: 6px; }
     nav { display: flex; gap: 6px; margin-bottom: 8px; }
     nav button.active { background: #303641; border-color: #4b5563; }
-    .hidden { display: none; }
+    .hidden { display: none !important; }
     .err-banner { background: #2a1414; border: 1px solid #7f1d1d; color: #fecaca; border-radius: 8px; padding: 8px; margin-bottom: 8px; font-size: 12px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .warn-banner { background: #2b2111; border: 1px solid #92400e; color: #fde68a; border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; font-size: 12px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .toast { position: fixed; bottom: 10px; left: 12px; right: 12px; background: #25282e; border: 1px solid #4b5563; color: var(--text); border-radius: 8px; padding: 7px 10px; font-size: 12px; text-align: center; z-index: 60; }
+    .toast.err { background: #2a1414; border-color: #7f1d1d; color: #fecaca; }
+
+    /* First-Run Setup Wizard Modal */
+    .wizard-backdrop {
+      position: fixed; inset: 0; background: rgba(9, 10, 12, 0.86);
+      display: flex; align-items: center; justify-content: center;
+      padding: 14px; z-index: 50;
+    }
+    .wizard-card {
+      width: 100%; max-width: 360px; max-height: 92vh; overflow-y: auto;
+      background: var(--card-elev); border: 1px solid #373c46;
+      border-radius: 14px; padding: 16px;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+    }
+    .wizard-title { font-size: 16px; font-weight: 700; margin-bottom: 4px; }
+    .wizard-sub { font-size: 12px; color: var(--muted); margin-bottom: 12px; line-height: 1.4; }
+    .wizard-section { font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; margin: 12px 0 6px; }
+    .browser-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .browser-grid button { padding: 8px 10px; font-weight: 500; text-align: center; }
+    .wizard-status { margin-top: 10px; font-size: 12px; min-height: 16px; color: #93c5fd; line-height: 1.35; }
+    .wizard-status.err { color: #fca5a5; }
+    .wizard-status.ok { color: #86efac; }
+    .wizard-footer { display: flex; justify-content: space-between; align-items: center; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
   </style>
 </head>
 <body>
@@ -88,8 +127,13 @@
     </div>
   </header>
   <div class="sub">
-    <span id="statusText">Starting tunnel...</span>
+    <span id="statusText">Pre-warming tunnel...</span>
     <span id="pinText">PIN: ----</span>
+  </div>
+
+  <div id="warnBanner" class="warn-banner hidden">
+    <span>Spotify is not connected yet.</span>
+    <button id="openWizardBtn" class="primary">Connect</button>
   </div>
 
   <div id="errBanner" class="err-banner hidden">
@@ -104,10 +148,16 @@
 
   <main id="viewMain">
     <div class="card">
-      <div class="np-title" id="npTitle">Nothing playing</div>
-      <div class="np-artist" id="npArtist">Connect Spotify in Settings</div>
+      <div class="np-row">
+        <img id="npArt" class="np-art hidden" alt="Album art" />
+        <div id="npArtFallback" class="np-art">♫</div>
+        <div class="np-meta">
+          <div class="np-title" id="npTitle">Nothing playing</div>
+          <div class="np-artist" id="npArtist">Checking Spotify...</div>
+        </div>
+      </div>
       <div class="controls">
-        <button data-act="previous">Prev</button>
+        <button data-act="prev">Prev</button>
         <button data-act="toggle" id="playBtn">Play</button>
         <button data-act="next">Next</button>
         <input id="vol" type="range" min="0" max="100" value="100" style="flex:1" />
@@ -118,7 +168,7 @@
     </div>
 
     <div class="card">
-      <details>
+      <details open>
         <summary>Queue (<span id="qCount">0</span>)</summary>
         <div id="queueList" style="margin-top:6px;"></div>
       </details>
@@ -145,8 +195,9 @@
       <details open>
         <summary>Spotify Auth</summary>
         <div class="controls">
-          <button id="loginWebviewBtn">Login with Spotify</button>
-          <button id="importCookiesBtn">Import Browser Cookies</button>
+          <button id="settingsWizardBtn" class="primary">Setup Wizard</button>
+          <button id="loginWebviewBtn">Sign in with Spotify</button>
+          <button id="importCookiesBtn">Auto-Import</button>
         </div>
         <input id="spdcInput" type="password" placeholder="Or paste sp_dc cookie manually..." />
         <div class="controls">
@@ -163,9 +214,70 @@
     </div>
   </section>
 
+  <!-- First-Run Spotify Setup Wizard -->
+  <div id="wizardModal" class="wizard-backdrop hidden">
+    <div class="wizard-card">
+      <div class="wizard-title">Connect Spotify to OpenJam</div>
+      <div class="wizard-sub">Import your active Spotify web session from a browser in one click, or sign in directly. Your tunnel is pre-warming in the background.</div>
+
+      <div class="wizard-section">1-Click Browser Import</div>
+      <div class="browser-grid">
+        <button data-browser="brave">Brave</button>
+        <button data-browser="chrome">Google Chrome</button>
+        <button data-browser="edge">Microsoft Edge</button>
+        <button data-browser="firefox">Firefox</button>
+      </div>
+      <div class="controls" style="margin-top:6px;">
+        <button data-browser="" style="width:100%;">Auto-Detect Installed Browser</button>
+      </div>
+
+      <div class="wizard-section">Or Sign In Directly</div>
+      <div class="controls" style="margin-top:0;">
+        <button id="wizWebviewBtn" class="primary" style="flex:1;">Sign in with Spotify</button>
+        <button id="wizCaptureBtn" class="hidden">I've Signed In</button>
+      </div>
+      <div class="row-sub" style="margin-top:5px;">Sign in inside the popup window, then close it — OpenJam captures your session automatically.</div>
+
+      <details style="margin-top:10px;">
+        <summary style="font-size:12px; color:var(--muted);">Manual sp_dc cookie</summary>
+        <input id="wizSpdcInput" type="password" placeholder="Paste sp_dc value..." />
+        <div class="controls">
+          <button id="wizSaveSpdcBtn">Connect with sp_dc</button>
+        </div>
+      </details>
+
+      <div id="wizStatus" class="wizard-status"></div>
+
+      <div class="wizard-footer">
+        <span class="row-sub" id="wizTunnelHint">Pre-warming tunnel...</span>
+        <button id="wizSkipBtn">Later</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
   <script>
     const $ = (id) => document.getElementById(id);
     let lastState = null;
+    let wizardDismissed = false;
+    let toastTimer = null;
+    let volDragging = false;
+
+    function showToast(msg, isErr = false) {
+      const el = $('toast');
+      el.textContent = msg;
+      el.classList.toggle('err', isErr);
+      el.classList.remove('hidden');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.add('hidden'), 2600);
+    }
+
+    function setWizStatus(msg, cls = '') {
+      const el = $('wizStatus');
+      el.textContent = msg;
+      el.className = 'wizard-status' + (cls ? ' ' + cls : '');
+    }
 
     $('tabMain').onclick = () => {
       $('tabMain').classList.add('active'); $('tabSettings').classList.remove('active');
@@ -182,7 +294,11 @@
         headers: { 'Content-Type': 'application/json' },
         ...opts,
       });
-      return res.json().catch(() => ({}));
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { ok: false, error: data.error || `HTTP ${res.status}`, ...data };
+      }
+      return data;
     }
 
     function fmtCode(code) {
@@ -192,6 +308,16 @@
 
     function escapeHTML(s) {
       return String(s || '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function openWizard() {
+      wizardDismissed = false;
+      $('wizardModal').classList.remove('hidden');
+    }
+
+    function closeWizard() {
+      wizardDismissed = true;
+      $('wizardModal').classList.add('hidden');
     }
 
     function render(data) {
@@ -214,12 +340,34 @@
         $('statusText').textContent = data.tunnelMessage || 'Connecting tunnel...';
         $('errBanner').classList.add('hidden');
       }
+      $('wizTunnelHint').textContent = data.tunnelMessage || 'Pre-warming tunnel...';
+
+      // Spotify auth warning banner & auto-wizard
+      const needsAuth = !!data.needsSpotifyAuth;
+      $('warnBanner').classList.toggle('hidden', !needsAuth);
+      if (needsAuth && !wizardDismissed) {
+        $('wizardModal').classList.remove('hidden');
+      } else if (data.spotifyConnected) {
+        $('wizardModal').classList.add('hidden');
+      }
 
       const np = data.snapshot?.nowPlaying || {};
       $('npTitle').textContent = np.title || 'Nothing playing';
-      $('npArtist').textContent = np.artist || (data.spotifyConnected ? 'Connected' : 'Connect Spotify in Settings');
+      $('npArtist').textContent = np.artist || (data.spotifyConnected ? 'Connected — play something on Spotify' : 'Connect Spotify to start');
       $('playBtn').textContent = np.isPlaying ? 'Pause' : 'Play';
-      if (typeof np.volumePercent === 'number') $('vol').value = np.volumePercent;
+
+      if (np.albumArtUrl) {
+        if ($('npArt').src !== np.albumArtUrl) $('npArt').src = np.albumArtUrl;
+        $('npArt').classList.remove('hidden');
+        $('npArtFallback').classList.add('hidden');
+      } else {
+        $('npArt').classList.add('hidden');
+        $('npArtFallback').classList.remove('hidden');
+      }
+
+      if (!volDragging && typeof np.volumePercent === 'number') {
+        $('vol').value = np.volumePercent;
+      }
 
       // Devices dropdown
       const devices = data.snapshot?.devices || [];
@@ -253,7 +401,6 @@
       $('permExplicit').checked = !!perms.blockExplicit;
       $('permVol').checked = !!perms.allowGuestVolume;
 
-      // Members is a JSON map keyed by memberId
       const membersMap = data.snapshot?.members || {};
       const members = Array.isArray(membersMap) ? membersMap : Object.values(membersMap);
       $('mCount').textContent = members.length;
@@ -272,54 +419,150 @@
           </div>`).join('');
     }
 
+    // Optimistic member action with rollback via refresh on error
     window.memberAct = async (id, action) => {
-      await api('/_desktop/members/' + encodeURIComponent(id), { method: 'POST', body: JSON.stringify({ action }) });
+      const res = await api('/_desktop/members/' + encodeURIComponent(id), { method: 'POST', body: JSON.stringify({ action }) });
+      if (!res.ok) showToast(res.error || 'Action failed', true);
       refresh();
     };
 
     $('copyBtn').onclick = () => {
-      if (lastState?.roomCode) navigator.clipboard?.writeText(lastState.roomCode);
+      if (lastState?.roomCode) {
+        navigator.clipboard?.writeText(lastState.roomCode);
+        showToast('Room code copied');
+      }
     };
     $('openWebBtn').onclick = () => api('/_desktop/open-web', { method: 'POST' });
     $('retryBtn').onclick = () => api('/_desktop/retry-tunnel', { method: 'POST' }).then(refresh);
+    $('openWizardBtn').onclick = openWizard;
+    $('settingsWizardBtn').onclick = openWizard;
+    $('wizSkipBtn').onclick = closeWizard;
 
+    // Optimistic playback controls
     document.querySelectorAll('[data-act]').forEach((btn) => {
-      btn.onclick = () => {
+      btn.onclick = async () => {
         let act = btn.dataset.act;
-        if (act === 'toggle') act = lastState?.snapshot?.nowPlaying?.isPlaying ? 'pause' : 'play';
-        api('/_desktop/playback', { method: 'POST', body: JSON.stringify({ action: act }) }).then(refresh);
+        const prevPlaying = !!lastState?.snapshot?.nowPlaying?.isPlaying;
+        if (act === 'toggle') {
+          act = prevPlaying ? 'pause' : 'play';
+          // Optimistically flip button immediately
+          $('playBtn').textContent = prevPlaying ? 'Play' : 'Pause';
+          if (lastState?.snapshot?.nowPlaying) lastState.snapshot.nowPlaying.isPlaying = !prevPlaying;
+        }
+        const res = await api('/_desktop/playback', { method: 'POST', body: JSON.stringify({ action: act }) });
+        if (!res.ok) {
+          if (btn.dataset.act === 'toggle') {
+            $('playBtn').textContent = prevPlaying ? 'Pause' : 'Play';
+            if (lastState?.snapshot?.nowPlaying) lastState.snapshot.nowPlaying.isPlaying = prevPlaying;
+          }
+          showToast(res.error || 'Playback command failed', true);
+        }
+        setTimeout(refresh, 400);
       };
     });
-    $('vol').onchange = (e) => {
-      api('/_desktop/playback', { method: 'POST', body: JSON.stringify({ action: 'volume', value: Number(e.target.value) }) });
-    };
-    $('deviceSelect').onchange = (e) => {
-      if (e.target.value) {
-        api('/_desktop/device', { method: 'POST', body: JSON.stringify({ deviceId: e.target.value }) }).then(refresh);
+
+    $('vol').oninput = () => { volDragging = true; };
+    $('vol').onchange = async (e) => {
+      volDragging = false;
+      const prevVol = lastState?.snapshot?.nowPlaying?.volumePercent;
+      const nextVol = Number(e.target.value);
+      const res = await api('/_desktop/playback', { method: 'POST', body: JSON.stringify({ action: 'volume', value: nextVol }) });
+      if (!res.ok) {
+        if (typeof prevVol === 'number') $('vol').value = prevVol;
+        showToast(res.error || 'Volume update failed', true);
       }
     };
 
-    const syncPerms = () => api('/_desktop/permissions', {
-      method: 'PATCH',
-      body: JSON.stringify({
-        allowGuestQueue: $('permQueue').checked,
-        requireApproval: $('permApprove').checked,
-        blockExplicit: $('permExplicit').checked,
-        allowGuestVolume: $('permVol').checked,
-      }),
-    }).then(refresh);
+    $('deviceSelect').onchange = async (e) => {
+      const prevId = lastState?.snapshot?.activeDeviceId || '';
+      const nextId = e.target.value;
+      if (!nextId) return;
+      const res = await api('/_desktop/device', { method: 'POST', body: JSON.stringify({ deviceId: nextId }) });
+      if (!res.ok) {
+        $('deviceSelect').value = prevId;
+        showToast(res.error || 'Failed to switch device', true);
+      } else {
+        showToast('Switched Spotify device');
+        setTimeout(refresh, 500);
+      }
+    };
+
+    const syncPerms = async () => {
+      const res = await api('/_desktop/permissions', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          allowGuestQueue: $('permQueue').checked,
+          requireApproval: $('permApprove').checked,
+          blockExplicit: $('permExplicit').checked,
+          allowGuestVolume: $('permVol').checked,
+        }),
+      });
+      if (!res.ok) showToast(res.error || 'Failed to update settings', true);
+      refresh();
+    };
     ['permQueue', 'permApprove', 'permExplicit', 'permVol'].forEach((id) => { $(id).onchange = syncPerms; });
 
+    // Wizard 1-click browser buttons
+    document.querySelectorAll('[data-browser]').forEach((btn) => {
+      btn.onclick = async () => {
+        const browser = btn.dataset.browser;
+        const label = browser ? browser.charAt(0).toUpperCase() + browser.slice(1) : 'installed browsers';
+        setWizStatus(`Importing Spotify session from ${label}...`);
+        const res = await api('/_desktop/auth/import', { method: 'POST', body: JSON.stringify({ browser }) });
+        if (res.ok) {
+          setWizStatus(`Connected to Spotify (${res.count} cookies)!`, 'ok');
+          showToast('Spotify connected!');
+          setTimeout(() => { closeWizard(); refresh(); }, 500);
+        } else {
+          setWizStatus(res.error || `No Spotify session found in ${label}. Make sure you're logged in to open.spotify.com.`, 'err');
+        }
+      };
+    });
+
+    $('wizWebviewBtn').onclick = async () => {
+      setWizStatus('Opening Spotify login window... Sign in, then close it to connect automatically.');
+      $('wizCaptureBtn').classList.remove('hidden');
+      await api('/_desktop/auth/login-webview', { method: 'POST' });
+    };
+
+    $('wizCaptureBtn').onclick = async () => {
+      setWizStatus('Reading Spotify session from login window...');
+      const res = await api('/_desktop/auth/capture-webview', { method: 'POST' });
+      if (res.ok) {
+        setWizStatus('Connected to Spotify!', 'ok');
+        showToast('Spotify connected!');
+        setTimeout(() => { closeWizard(); refresh(); }, 400);
+      } else {
+        setWizStatus(res.error || 'No session found yet — finish signing in and close the login window.', 'err');
+      }
+    };
+
+    $('wizSaveSpdcBtn').onclick = async () => {
+      const val = $('wizSpdcInput').value.trim();
+      if (!val) return;
+      setWizStatus('Connecting with sp_dc...');
+      const res = await api('/_desktop/auth/paste', { method: 'POST', body: JSON.stringify({ spDc: val }) });
+      if (res.ok) {
+        $('wizSpdcInput').value = '';
+        setWizStatus('Connected to Spotify!', 'ok');
+        showToast('Spotify connected!');
+        setTimeout(() => { closeWizard(); refresh(); }, 400);
+      } else {
+        setWizStatus(res.error || 'Invalid sp_dc cookie', 'err');
+      }
+    };
+
+    // Settings tab auth shortcuts
     $('loginWebviewBtn').onclick = async () => {
       $('authStatus').textContent = 'Opening Spotify login...';
       await api('/_desktop/auth/login-webview', { method: 'POST' });
-      $('authStatus').textContent = 'Sign in, then click Import Browser Cookies or paste sp_dc.';
+      $('authStatus').textContent = 'Sign in and close the window — OpenJam captures it automatically.';
     };
 
     $('importCookiesBtn').onclick = async () => {
       $('authStatus').textContent = 'Importing from browser...';
-      const res = await api('/_desktop/auth/import', { method: 'POST' });
-      $('authStatus').textContent = res.ok ? `Connected (${res.count} cookies imported)` : (res.error || 'Import failed');
+      const res = await api('/_desktop/auth/import', { method: 'POST', body: JSON.stringify({ browser: '' }) });
+      $('authStatus').textContent = res.ok ? `Connected (${res.count} cookies)` : (res.error || 'Import failed');
       refresh();
     };
 
@@ -343,7 +586,9 @@
 
     async function refresh() {
       const data = await api('/_desktop/status');
-      render(data);
+      if (data && typeof data === 'object' && 'snapshot' in data) {
+        render(data);
+      }
       if ($('logsDetails').open) refreshLogs();
     }
 

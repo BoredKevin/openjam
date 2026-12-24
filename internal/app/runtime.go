@@ -47,11 +47,12 @@ type Runtime struct {
 	Logs    *logbuf.Buffer
 	Logger  *slog.Logger
 
-	mu         sync.Mutex
-	httpServer *http.Server
-	listener   net.Listener
-	boundPort  int
-	handedOff  bool
+	mu            sync.Mutex
+	httpServer    *http.Server
+	listener      net.Listener
+	boundPort     int
+	handedOff     bool
+	lastLyricsURI string
 }
 
 func NewRuntime(opts Options, state *core.RoomState) *Runtime {
@@ -103,41 +104,63 @@ func NewRuntime(opts Options, state *core.RoomState) *Runtime {
 		spSvc := spotify.NewService(state, opts.Backend, spotify.Callbacks{
 			OnNowPlaying: func(np core.NowPlaying) {
 				srv.Hub().Broadcast("now_playing", np)
-				if np.TrackURI != nil && *np.TrackURI != "" {
-					title, artist := "", ""
-					if np.Title != nil {
-						title = *np.Title
-					}
-					if np.Artist != nil {
-						artist = *np.Artist
-					}
-					go func(uri, t, a string, dur int) {
-						res := lyricSvc.Resolve(context.Background(), uri, t, a, dur)
-						ls := core.LyricsState{
-							TrackURI:    &uri,
-							Status:      res.Status,
-							UpdatedAt:   res.UpdatedAt,
-							SyncType:    res.SyncType,
-						}
-						if res.Data != "" {
-							ls.Data = &res.Data
-						}
-						if res.Format != "" {
-							ls.Format = &res.Format
-						}
-						if res.SourceLabel != "" {
-							ls.SourceLabel = &res.SourceLabel
-						}
-						if res.SourceURL != "" {
-							ls.SourceURL = &res.SourceURL
-						}
-						if res.ISRC != "" {
-							ls.ISRC = &res.ISRC
-						}
-						state.SetLyrics(ls)
-						srv.Hub().Broadcast("lyrics_updated", ls)
-					}(*np.TrackURI, title, artist, np.DurationMs)
+
+				trackURI := ""
+				if np.TrackURI != nil {
+					trackURI = *np.TrackURI
 				}
+
+				rt.mu.Lock()
+				if trackURI == rt.lastLyricsURI {
+					rt.mu.Unlock()
+					return
+				}
+				rt.lastLyricsURI = trackURI
+				rt.mu.Unlock()
+
+				if trackURI == "" {
+					return
+				}
+				title, artist := "", ""
+				if np.Title != nil {
+					title = *np.Title
+				}
+				if np.Artist != nil {
+					artist = *np.Artist
+				}
+				go func(uri, t, a string, dur int) {
+					res := lyricSvc.Resolve(context.Background(), uri, t, a, dur)
+					// Skip stale broadcast if track changed while resolving.
+					rt.mu.Lock()
+					currentURI := rt.lastLyricsURI
+					rt.mu.Unlock()
+					if currentURI != uri {
+						return
+					}
+					ls := core.LyricsState{
+						TrackURI:  &uri,
+						Status:    res.Status,
+						UpdatedAt: res.UpdatedAt,
+						SyncType:  res.SyncType,
+					}
+					if res.Data != "" {
+						ls.Data = &res.Data
+					}
+					if res.Format != "" {
+						ls.Format = &res.Format
+					}
+					if res.SourceLabel != "" {
+						ls.SourceLabel = &res.SourceLabel
+					}
+					if res.SourceURL != "" {
+						ls.SourceURL = &res.SourceURL
+					}
+					if res.ISRC != "" {
+						ls.ISRC = &res.ISRC
+					}
+					state.SetLyrics(ls)
+					srv.Hub().Broadcast("lyrics_updated", ls)
+				}(trackURI, title, artist, np.DurationMs)
 			},
 			OnQueue: func(q core.QueuePayload) {
 				srv.Hub().Broadcast("queue_updated", q)
@@ -243,4 +266,34 @@ func ImportBrowserCookies(ctx context.Context, browser, profile string) (int, er
 		return 0, err
 	}
 	return len(list), nil
+}
+
+// ImportWebView2Cookies extracts Spotify cookies directly from a Wails WebView2
+// user data directory (which uses Microsoft Edge's Chromium SQLite + DPAPI store)
+// and saves them atomically to ~/.openjam/cookies.json.
+func ImportWebView2Cookies(ctx context.Context, userDataDir string) (int, error) {
+	if userDataDir == "" {
+		return 0, cookies.ErrNoCookies
+	}
+	candidates := []string{
+		filepath.Join(userDataDir, "EBWebView", "Default", "Network", "Cookies"),
+		filepath.Join(userDataDir, "EBWebView", "Default"),
+		filepath.Join(userDataDir, "Default", "Network", "Cookies"),
+		filepath.Join(userDataDir, "Default"),
+	}
+	var lastErr error
+	for _, cand := range candidates {
+		if _, err := os.Stat(cand); err != nil {
+			continue
+		}
+		n, err := ImportBrowserCookies(ctx, "edge", cand)
+		if err == nil && n > 0 {
+			return n, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return 0, lastErr
+	}
+	return 0, cookies.ErrNoCookies
 }

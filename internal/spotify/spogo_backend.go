@@ -12,6 +12,8 @@ import (
 	spogopkg "github.com/steipete/spogo/pkg/spotify"
 )
 
+const maxMetaCacheEntries = 500
+
 // SpogoBackend implements Backend by delegating to upstream spogo's ConnectClient
 // and CookieTokenProvider via the thin pkg/spotify export package.
 type SpogoBackend struct {
@@ -20,11 +22,17 @@ type SpogoBackend struct {
 	mu     sync.RWMutex
 	client *spogopkg.ConnectClient
 	tokens spogopkg.CookieTokenProvider
+
+	metaMu    sync.RWMutex
+	metaCache map[string]TrackResult
 }
 
 // NewSpogoBackend creates a Spotify Connect backend backed by spogo.
 func NewSpogoBackend(configDir string) *SpogoBackend {
-	return &SpogoBackend{configDir: configDir}
+	return &SpogoBackend{
+		configDir: configDir,
+		metaCache: make(map[string]TrackResult),
+	}
 }
 
 func (b *SpogoBackend) Connect(ctx context.Context, spDC, spT string) error {
@@ -81,6 +89,42 @@ func (b *SpogoBackend) getClient() (*spogopkg.ConnectClient, error) {
 	return c, nil
 }
 
+func (b *SpogoBackend) cacheTrackMeta(t TrackResult) {
+	if t.TrackURI == "" {
+		return
+	}
+	b.metaMu.Lock()
+	defer b.metaMu.Unlock()
+	if existing, ok := b.metaCache[t.TrackURI]; ok {
+		if t.Title == "" {
+			t.Title = existing.Title
+		}
+		if t.Artist == "" {
+			t.Artist = existing.Artist
+		}
+		if t.AlbumArtURL == "" {
+			t.AlbumArtURL = existing.AlbumArtURL
+		}
+		if t.DurationMs <= 0 {
+			t.DurationMs = existing.DurationMs
+		}
+	} else if len(b.metaCache) >= maxMetaCacheEntries {
+		// Evict an arbitrary entry to keep memory bounded.
+		for k := range b.metaCache {
+			delete(b.metaCache, k)
+			break
+		}
+	}
+	b.metaCache[t.TrackURI] = t
+}
+
+func (b *SpogoBackend) lookupTrackMeta(uri string) (TrackResult, bool) {
+	b.metaMu.RLock()
+	defer b.metaMu.RUnlock()
+	t, ok := b.metaCache[uri]
+	return t, ok
+}
+
 func (b *SpogoBackend) Search(ctx context.Context, query string, limit int) ([]TrackResult, error) {
 	c, err := b.getClient()
 	if err != nil {
@@ -89,19 +133,22 @@ func (b *SpogoBackend) Search(ctx context.Context, query string, limit int) ([]T
 	if limit <= 0 {
 		limit = 10
 	}
-	res, err := c.Search(ctx, "track", query, limit, 0)
+	tracks, err := c.OpenJamSearchTracks(ctx, query, limit)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]TrackResult, 0, len(res.Items))
-	for _, it := range res.Items {
-		out = append(out, TrackResult{
-			TrackURI:   it.URI,
-			Title:      it.Name,
-			Artist:     strings.Join(it.Artists, ", "),
-			DurationMs: it.DurationMS,
-			IsExplicit: it.Explicit,
-		})
+	out := make([]TrackResult, 0, len(tracks))
+	for _, it := range tracks {
+		tr := TrackResult{
+			TrackURI:    it.URI,
+			Title:       it.Title,
+			Artist:      it.Artist,
+			AlbumArtURL: spogopkg.NormalizeSpotifyImageURL(it.ImageURL),
+			DurationMs:  it.DurationMS,
+			IsExplicit:  it.Explicit,
+		}
+		b.cacheTrackMeta(tr)
+		out = append(out, tr)
 	}
 	return out, nil
 }
@@ -111,29 +158,89 @@ func (b *SpogoBackend) ClusterState(ctx context.Context) (ClusterSnapshot, error
 	if err != nil {
 		return ClusterSnapshot{}, err
 	}
-	status, err := c.Playback(ctx)
+	raw, err := c.OpenJamClusterSnapshot(ctx)
 	if err != nil {
 		return ClusterSnapshot{}, err
 	}
+	return b.convertSnapshot(raw), nil
+}
 
+func (b *SpogoBackend) convertSnapshot(raw spogopkg.OpenJamSnapshot) ClusterSnapshot {
+	snap := convertOpenJamSnapshot(raw)
+	if snap.TrackURI != "" {
+		if cached, ok := b.lookupTrackMeta(snap.TrackURI); ok {
+			if snap.Title == "" {
+				snap.Title = cached.Title
+			}
+			if snap.Artist == "" {
+				snap.Artist = cached.Artist
+			}
+			if snap.AlbumArtURL == "" {
+				snap.AlbumArtURL = cached.AlbumArtURL
+			}
+			if snap.DurationMs <= 0 {
+				snap.DurationMs = cached.DurationMs
+			}
+		}
+		b.cacheTrackMeta(TrackResult{
+			TrackURI:    snap.TrackURI,
+			Title:       snap.Title,
+			Artist:      snap.Artist,
+			AlbumArtURL: snap.AlbumArtURL,
+			DurationMs:  snap.DurationMs,
+		})
+	}
+	for i := range snap.AutoplayPreview {
+		ap := &snap.AutoplayPreview[i]
+		if cached, ok := b.lookupTrackMeta(ap.TrackURI); ok {
+			if ap.Title == "" {
+				ap.Title = cached.Title
+			}
+			if ap.Artist == "" {
+				ap.Artist = cached.Artist
+			}
+			if ap.AlbumArtURL == "" {
+				ap.AlbumArtURL = cached.AlbumArtURL
+			}
+			if ap.DurationMs <= 0 {
+				ap.DurationMs = cached.DurationMs
+			}
+		} else if ap.Title != "" || ap.AlbumArtURL != "" {
+			b.cacheTrackMeta(TrackResult{
+				TrackURI:    ap.TrackURI,
+				Title:       ap.Title,
+				Artist:      ap.Artist,
+				AlbumArtURL: ap.AlbumArtURL,
+				DurationMs:  ap.DurationMs,
+			})
+		}
+	}
+	return snap
+}
+
+func convertOpenJamSnapshot(raw spogopkg.OpenJamSnapshot) ClusterSnapshot {
+	ts := raw.TimestampMS
+	if ts <= 0 {
+		ts = time.Now().UnixMilli()
+	}
 	snap := ClusterSnapshot{
-		ActiveDeviceID:   status.Device.ID,
-		ActiveDeviceName: status.Device.Name,
-		VolumePercent:    status.Device.Volume,
-		PositionMs:       status.ProgressMS,
-		IsPlaying:        status.IsPlaying,
-		TimestampMs:      time.Now().UnixMilli(),
+		ActiveDeviceID:   raw.ActiveDeviceID,
+		ActiveDeviceName: raw.ActiveDeviceName,
+		VolumePercent:    raw.VolumePercent,
+		PositionMs:       raw.PositionMS,
+		IsPlaying:        raw.IsPlaying,
+		TimestampMs:      ts,
 	}
-	if status.Item != nil {
-		snap.TrackURI = status.Item.URI
-		snap.Title = status.Item.Name
-		snap.Artist = strings.Join(status.Item.Artists, ", ")
-		snap.DurationMs = status.Item.DurationMS
+	if raw.Track != nil {
+		snap.TrackURI = raw.Track.URI
+		snap.Title = raw.Track.Title
+		snap.Artist = raw.Track.Artist
+		snap.AlbumArtURL = spogopkg.NormalizeSpotifyImageURL(raw.Track.ImageURL)
+		snap.DurationMs = raw.Track.DurationMS
 	}
-
-	if devs, err := c.Devices(ctx); err == nil {
-		snap.Devices = make([]core.Device, 0, len(devs))
-		for _, d := range devs {
+	if len(raw.Devices) > 0 {
+		snap.Devices = make([]core.Device, 0, len(raw.Devices))
+		for _, d := range raw.Devices {
 			snap.Devices = append(snap.Devices, core.Device{
 				ID:             d.ID,
 				Name:           d.Name,
@@ -144,20 +251,19 @@ func (b *SpogoBackend) ClusterState(ctx context.Context) (ClusterSnapshot, error
 			})
 		}
 	}
-
-	if q, err := c.Queue(ctx); err == nil && len(q.Queue) > 0 {
-		snap.AutoplayPreview = make([]core.AutoplayTrack, 0, len(q.Queue))
-		for _, it := range q.Queue {
+	if len(raw.NextTracks) > 0 {
+		snap.AutoplayPreview = make([]core.AutoplayTrack, 0, len(raw.NextTracks))
+		for _, it := range raw.NextTracks {
 			snap.AutoplayPreview = append(snap.AutoplayPreview, core.AutoplayTrack{
-				TrackURI:   it.URI,
-				Title:      it.Name,
-				Artist:     strings.Join(it.Artists, ", "),
-				DurationMs: it.DurationMS,
+				TrackURI:    it.URI,
+				Title:       it.Title,
+				Artist:      it.Artist,
+				AlbumArtURL: spogopkg.NormalizeSpotifyImageURL(it.ImageURL),
+				DurationMs:  it.DurationMS,
 			})
 		}
 	}
-
-	return snap, nil
+	return snap
 }
 
 func (b *SpogoBackend) Play(ctx context.Context, uri string) error {

@@ -14,12 +14,13 @@ import (
 
 	"github.com/BoredKevin/openjam/internal/atomicfile"
 	"github.com/BoredKevin/openjam/internal/core"
+	spogopkg "github.com/steipete/spogo/pkg/spotify"
 )
 
 const (
 	JITDispatchWindowMs = 15000
 	DriftThresholdMs    = 350
-	DefaultPollInterval = 4 * time.Second
+	DefaultPollInterval = 30 * time.Second
 )
 
 // Callbacks notifies the HTTP/WS server when Spotify state mutates room state.
@@ -43,6 +44,7 @@ type Service struct {
 
 	mu        sync.Mutex
 	connected bool
+	loopCtx   context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 }
@@ -105,6 +107,7 @@ func (s *Service) Start(ctx context.Context, spDC, spT string) error {
 	loopCtx, cancel := context.WithCancel(ctx)
 	s.mu.Lock()
 	s.connected = true
+	s.loopCtx = loopCtx
 	s.cancel = cancel
 	dealerURL := s.dealerURL
 	s.mu.Unlock()
@@ -114,6 +117,18 @@ func (s *Service) Start(ctx context.Context, spDC, spT string) error {
 		defer s.wg.Done()
 		DealerLoop(loopCtx, dealerURL, s.backend.AccessToken, func(ev DealerEvent) {
 			if strings.Contains(ev.URI, "connect-state") {
+				nowMs := time.Now().UnixMilli()
+				if rawSnap, ok := spogopkg.ParseOpenJamClusterUpdate(ev.Raw, nowMs); ok {
+					var snap ClusterSnapshot
+					if sb, ok := s.backend.(*SpogoBackend); ok {
+						snap = sb.convertSnapshot(rawSnap)
+					} else {
+						snap = convertOpenJamSnapshot(rawSnap)
+					}
+					s.ApplyClusterSnapshot(snap, nowMs)
+					_, _ = s.MaybeDispatchNext(loopCtx, false, nowMs)
+					return
+				}
 				s.RequestRefresh()
 			}
 		}, s.logger)
@@ -132,6 +147,7 @@ func (s *Service) Stop() {
 	s.mu.Lock()
 	cancel := s.cancel
 	s.cancel = nil
+	s.loopCtx = nil
 	s.connected = false
 	s.mu.Unlock()
 	if cancel != nil {
@@ -148,6 +164,31 @@ func (s *Service) RequestRefresh() {
 	select {
 	case s.refreshCh <- struct{}{}:
 	default:
+	}
+}
+
+// scheduleResync triggers staggered fallback refreshes after user playback actions,
+// matching the original Python client's post-action resync cadence (0.7s, 2.2s).
+func (s *Service) scheduleResync(delays ...time.Duration) {
+	s.mu.Lock()
+	ctx := s.loopCtx
+	s.mu.Unlock()
+	if ctx == nil {
+		s.RequestRefresh()
+		return
+	}
+	for _, d := range delays {
+		delay := d
+		go func() {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				s.RequestRefresh()
+			}
+		}()
 	}
 }
 
@@ -177,8 +218,9 @@ func (s *Service) PollOnce(ctx context.Context) {
 		s.logger.Debug("cluster state poll failed", "err", err)
 		return
 	}
-	s.ApplyClusterSnapshot(snap, time.Now().UnixMilli())
-	_, _ = s.MaybeDispatchNext(ctx, false, time.Now().UnixMilli())
+	nowMs := time.Now().UnixMilli()
+	s.ApplyClusterSnapshot(snap, nowMs)
+	_, _ = s.MaybeDispatchNext(ctx, false, nowMs)
 }
 
 // ApplyClusterSnapshot updates RoomState from Spotify cluster state using a 350ms drift guard.
@@ -206,11 +248,21 @@ func (s *Service) ApplyClusterSnapshot(snap ClusterSnapshot, nowMs int64) {
 	if prev.TrackURI != nil {
 		prevURI = *prev.TrackURI
 	}
+	prevArt := ""
+	if prev.AlbumArtURL != nil {
+		prevArt = *prev.AlbumArtURL
+	}
+	if snap.TrackURI != "" && snap.TrackURI == prevURI && snap.AlbumArtURL == "" && prevArt != "" {
+		snap.AlbumArtURL = prevArt
+	}
+
 	projectedPos := prev.LivePositionMS(nowMs)
 	drift := math.Abs(float64(snap.PositionMs - projectedPos))
+	artChanged := snap.TrackURI != "" && snap.AlbumArtURL != "" && snap.AlbumArtURL != prevArt
 	changed := prevURI != snap.TrackURI ||
 		prev.IsPlaying != snap.IsPlaying ||
 		prev.VolumePercent != snap.VolumePercent ||
+		artChanged ||
 		drift >= DriftThresholdMs
 
 	if !changed {
@@ -228,11 +280,16 @@ func (s *Service) ApplyClusterSnapshot(snap ClusterSnapshot, nowMs int64) {
 			np.AlbumArtURL = nil
 			np.DurationMs = 0
 		} else {
-			uri, title, artist, art := snap.TrackURI, snap.Title, snap.Artist, snap.AlbumArtURL
+			uri, title, artist := snap.TrackURI, snap.Title, snap.Artist
 			np.TrackURI = &uri
 			np.Title = &title
 			np.Artist = &artist
-			np.AlbumArtURL = &art
+			if snap.AlbumArtURL != "" {
+				art := snap.AlbumArtURL
+				np.AlbumArtURL = &art
+			} else {
+				np.AlbumArtURL = nil
+			}
 			np.DurationMs = snap.DurationMs
 		}
 		np.PositionMs = max(0, snap.PositionMs)
@@ -322,7 +379,7 @@ func (s *Service) ResumeFromHandoff(ctx context.Context, trackURI string, positi
 	if !isPlaying {
 		_ = s.backend.Pause(ctx)
 	}
-	s.RequestRefresh()
+	s.scheduleResync(700*time.Millisecond, 2200*time.Millisecond)
 	return nil
 }
 
@@ -362,7 +419,7 @@ func (s *Service) PlaybackAction(ctx context.Context, action string, value *int)
 		}
 	}
 	if err == nil {
-		s.RequestRefresh()
+		s.scheduleResync(700*time.Millisecond, 2200*time.Millisecond)
 	}
 	return err
 }
@@ -375,6 +432,6 @@ func (s *Service) SelectDevice(ctx context.Context, deviceID string) error {
 	if err := s.backend.Transfer(ctx, deviceID); err != nil {
 		return err
 	}
-	s.RequestRefresh()
+	s.scheduleResync(700*time.Millisecond, 2200*time.Millisecond)
 	return nil
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -22,20 +23,25 @@ import (
 const (
 	DefaultBrokerURL = "https://jam.bkev.in"
 	heartbeatPeriod  = 60 * time.Minute
+
+	PhaseIdle        = "idle"
+	PhasePrewarming  = "prewarming"
+	PhasePropagating = "propagating"
+	PhaseReady       = "ready"
+	PhaseRegistering = "registering"
+	PhaseConnected   = "connected"
+	PhaseError       = "error"
 )
 
 var (
 	tryCloudflareRe   = regexp.MustCompile(`https://[a-z0-9-]+\.trycloudflare\.com`)
 	brokerRetryDelays = []time.Duration{
 		2000 * time.Millisecond,
-		2000 * time.Millisecond,
-		3000 * time.Millisecond,
 		3000 * time.Millisecond,
 		4000 * time.Millisecond,
-		4000 * time.Millisecond,
-		5000 * time.Millisecond,
-		5000 * time.Millisecond,
 	}
+	propagationTimeout  = 25 * time.Second
+	propagationInterval = 1 * time.Second
 )
 
 // Registration holds the active broker room code and revoke credentials.
@@ -48,19 +54,22 @@ type Registration struct {
 
 // Manager owns the cloudflared subprocess, optional pre-warming, and broker lifecycle.
 type Manager struct {
-	port       int
-	brokerURL  string
-	configDir  string
-	httpClient *http.Client
-	logger     *slog.Logger
+	port        int
+	brokerURL   string
+	configDir   string
+	httpClient  *http.Client
+	probeClient *http.Client
+	logger      *slog.Logger
 
-	mu            sync.Mutex
-	cmd           *exec.Cmd
-	prewarmedURL  string
-	prewarmErr    error
-	prewarmDone   chan struct{}
-	reg           *Registration
-	cancelHeart   context.CancelFunc
+	mu           sync.Mutex
+	cmd          *exec.Cmd
+	prewarmedURL string
+	prewarmErr   error
+	prewarmDone  chan struct{}
+	reg          *Registration
+	cancelHeart  context.CancelFunc
+	phase        string
+	lastErr      string
 }
 
 func NewManager(port int, brokerURL, configDir string, logger *slog.Logger) *Manager {
@@ -71,15 +80,68 @@ func NewManager(port int, brokerURL, configDir string, logger *slog.Logger) *Man
 		logger = slog.Default()
 	}
 	return &Manager{
-		port:       port,
-		brokerURL:  strings.TrimRight(brokerURL, "/"),
-		configDir:  configDir,
-		httpClient: &http.Client{Timeout: 10 * time.Second},
-		logger:     logger,
+		port:        port,
+		brokerURL:   strings.TrimRight(brokerURL, "/"),
+		configDir:   configDir,
+		httpClient:  &http.Client{Timeout: 10 * time.Second},
+		probeClient: newCloudflareDNSClient(4 * time.Second),
+		logger:      logger,
+		phase:       PhaseIdle,
 	}
 }
 
-// Prewarm starts cloudflared in the background so DNS propagation overlaps with setup.
+// newCloudflareDNSClient returns an HTTP client whose DNS resolver queries 1.1.1.1:53
+// directly, bypassing Windows' negative DNS cache for newly minted trycloudflare.com subdomains.
+func newCloudflareDNSClient(timeout time.Duration) *http.Client {
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 3 * time.Second}
+			return d.DialContext(ctx, "udp", "1.1.1.1:53")
+		},
+	}
+	dialer := &net.Dialer{
+		Timeout:  timeout,
+		Resolver: resolver,
+	}
+	tr := &http.Transport{
+		DialContext:         dialer.DialContext,
+		TLSHandshakeTimeout: timeout,
+		DisableKeepAlives:   true,
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+	}
+}
+
+func (m *Manager) setPhase(phase, errMsg string) {
+	m.mu.Lock()
+	m.phase = phase
+	m.lastErr = errMsg
+	m.mu.Unlock()
+}
+
+// Phase returns the current tunnel lifecycle phase and any last error message.
+func (m *Manager) Phase() (string, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.phase, m.lastErr
+}
+
+// CurrentRegistration returns a copy of the active broker registration, if any.
+func (m *Manager) CurrentRegistration() *Registration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.reg == nil {
+		return nil
+	}
+	cp := *m.reg
+	return &cp
+}
+
+// Prewarm starts cloudflared and verifies edge DNS propagation in the background
+// without touching the Cloudflare Workers broker.
 func (m *Manager) Prewarm(ctx context.Context) {
 	m.mu.Lock()
 	if m.prewarmDone != nil || m.cmd != nil {
@@ -88,35 +150,56 @@ func (m *Manager) Prewarm(ctx context.Context) {
 	}
 	done := make(chan struct{})
 	m.prewarmDone = done
+	m.phase = PhasePrewarming
+	m.lastErr = ""
 	m.mu.Unlock()
 
 	go func() {
 		defer close(done)
 		url, err := m.spawnTunnel(ctx, 30*time.Second)
+		if err == nil {
+			m.setPhase(PhasePropagating, "")
+			if propErr := m.waitForPropagation(ctx, url); propErr != nil {
+				m.logger.Warn("tunnel propagation probe timed out; will still allow broker check", "url", url, "err", propErr)
+			} else {
+				m.logger.Info("tunnel propagated and healthy via 1.1.1.1", "url", url)
+			}
+		}
 		m.mu.Lock()
 		m.prewarmedURL = url
 		m.prewarmErr = err
+		if err != nil {
+			m.phase = PhaseError
+			m.lastErr = err.Error()
+		} else {
+			m.phase = PhaseReady
+			m.lastErr = ""
+		}
 		m.mu.Unlock()
 		if err != nil {
 			m.logger.Warn("tunnel prewarm failed", "err", err)
 		} else {
-			m.logger.Info("tunnel prewarmed", "url", url)
+			m.logger.Info("tunnel prewarmed and ready", "url", url)
 		}
 	}()
 }
 
-// Start waits for a pre-warmed tunnel (or spawns one) and registers with the broker.
+// Start waits for a pre-warmed (and propagated) tunnel or spawns one, then registers with the broker.
 func (m *Manager) Start(ctx context.Context) (Registration, error) {
 	tunnelURL, err := m.acquireTunnelURL(ctx)
 	if err != nil {
+		m.setPhase(PhaseError, err.Error())
 		return Registration{}, err
 	}
+	m.setPhase(PhaseRegistering, "")
 	reg, err := m.registerWithBroker(ctx, tunnelURL)
 	if err != nil {
+		m.setPhase(PhaseError, err.Error())
 		_ = m.Stop(false)
 		return Registration{}, err
 	}
 	m.setRegistration(reg)
+	m.setPhase(PhaseConnected, "")
 	return reg, nil
 }
 
@@ -124,14 +207,18 @@ func (m *Manager) Start(ctx context.Context) (Registration, error) {
 func (m *Manager) StartTakeover(ctx context.Context, code, oldRevokeToken string) (Registration, error) {
 	tunnelURL, err := m.acquireTunnelURL(ctx)
 	if err != nil {
+		m.setPhase(PhaseError, err.Error())
 		return Registration{}, err
 	}
+	m.setPhase(PhaseRegistering, "")
 	reg, err := m.transferWithBroker(ctx, code, oldRevokeToken, tunnelURL)
 	if err != nil {
+		m.setPhase(PhaseError, err.Error())
 		_ = m.Stop(false)
 		return Registration{}, err
 	}
 	m.setRegistration(reg)
+	m.setPhase(PhaseConnected, "")
 	return reg, nil
 }
 
@@ -155,7 +242,78 @@ func (m *Manager) acquireTunnelURL(ctx context.Context) (string, error) {
 			return "", ctx.Err()
 		}
 	}
-	return m.spawnTunnel(ctx, 30*time.Second)
+
+	m.setPhase(PhasePrewarming, "")
+	url, err = m.spawnTunnel(ctx, 30*time.Second)
+	if err != nil {
+		return "", err
+	}
+	m.setPhase(PhasePropagating, "")
+	if propErr := m.waitForPropagation(ctx, url); propErr != nil {
+		m.logger.Warn("tunnel propagation probe timed out; proceeding to broker check", "url", url, "err", propErr)
+	}
+	return url, nil
+}
+
+// waitForPropagation polls <tunnelURL>/api/health directly via 1.1.1.1 DNS until it receives
+// HTTP 200 with {"app":"openjam"}, preventing wasted Cloudflare Workers broker retries.
+func (m *Manager) waitForPropagation(ctx context.Context, tunnelURL string) error {
+	healthURL := strings.TrimRight(tunnelURL, "/") + "/api/health"
+	deadline := time.NewTimer(propagationTimeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(propagationInterval)
+	defer ticker.Stop()
+
+	var lastErr error
+	for {
+		if err := m.probeHealthOnce(ctx, healthURL); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			if lastErr != nil {
+				return fmt.Errorf("tunnel not reachable after %s: %w", propagationTimeout, lastErr)
+			}
+			return fmt.Errorf("tunnel not reachable after %s", propagationTimeout)
+		case <-ticker.C:
+		}
+	}
+}
+
+func (m *Manager) probeHealthOnce(ctx context.Context, healthURL string) error {
+	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, healthURL, nil)
+	if err != nil {
+		return err
+	}
+	client := m.probeClient
+	if client == nil {
+		client = m.httpClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("health HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		App string `json:"app"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&payload); err != nil {
+		return err
+	}
+	if payload.App != "openjam" {
+		return fmt.Errorf("unexpected health payload app=%q", payload.App)
+	}
+	return nil
 }
 
 func (m *Manager) spawnTunnel(ctx context.Context, timeout time.Duration) (string, error) {
@@ -269,13 +427,12 @@ func (m *Manager) spawnTunnel(ctx context.Context, timeout time.Duration) (strin
 		return "", fmt.Errorf("timed out waiting for cloudflared tunnel URL")
 	}
 
-	// Wait for cloudflared to establish an edge connection before asking the broker to probe /api/health.
+	// Wait for cloudflared to establish an edge connection before probing /api/health.
 	select {
 	case <-connCh:
-		m.logger.Info("cloudflared edge connection registered; waiting for DNS propagation...")
-		time.Sleep(2 * time.Second)
+		m.logger.Info("cloudflared edge connection registered; verifying DNS propagation via 1.1.1.1...")
 	case <-time.After(15 * time.Second):
-		m.logger.Warn("cloudflared did not report Registered tunnel connection within 15s; proceeding to broker verification")
+		m.logger.Warn("cloudflared did not report Registered tunnel connection within 15s; probing health directly")
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
@@ -400,6 +557,10 @@ func (m *Manager) Stop(revoke bool) error {
 	m.reg = nil
 	cmd := m.cmd
 	m.cmd = nil
+	m.prewarmedURL = ""
+	m.prewarmErr = nil
+	m.prewarmDone = nil
+	m.phase = PhaseIdle
 	m.mu.Unlock()
 
 	if cancelHeart != nil {
