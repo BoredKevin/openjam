@@ -45,7 +45,7 @@
     }
     .np-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .np-artist { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
-    .controls { display: flex; gap: 6px; align-items: center; margin-top: 8px; }
+    .controls { display: flex; gap: 6px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
     button {
       background: #25282e;
       color: var(--text);
@@ -57,7 +57,7 @@
     }
     button:hover { background: #2f333b; }
     button.danger { color: #fca5a5; border-color: #7f1d1d; }
-    input[type="password"], input[type="text"] {
+    select, input[type="password"], input[type="text"] {
       width: 100%;
       background: #111214;
       color: var(--text);
@@ -112,6 +112,9 @@
         <button data-act="next">Next</button>
         <input id="vol" type="range" min="0" max="100" value="100" style="flex:1" />
       </div>
+      <select id="deviceSelect" title="Spotify Connect device">
+        <option value="">No Spotify devices</option>
+      </select>
     </div>
 
     <div class="card">
@@ -139,9 +142,13 @@
       </details>
     </div>
     <div class="card">
-      <details>
+      <details open>
         <summary>Spotify Auth</summary>
-        <input id="spdcInput" type="password" placeholder="Paste sp_dc cookie..." />
+        <div class="controls">
+          <button id="loginWebviewBtn">Login with Spotify</button>
+          <button id="importCookiesBtn">Import Browser Cookies</button>
+        </div>
+        <input id="spdcInput" type="password" placeholder="Or paste sp_dc cookie manually..." />
         <div class="controls">
           <button id="saveSpdcBtn">Save sp_dc</button>
           <span id="authStatus" class="row-sub"></span>
@@ -183,6 +190,10 @@
       return code.slice(0, 3) + ' ' + code.slice(3);
     }
 
+    function escapeHTML(s) {
+      return String(s || '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
     function render(data) {
       lastState = data;
       $('code').textContent = fmtCode(data.roomCode);
@@ -206,9 +217,23 @@
 
       const np = data.snapshot?.nowPlaying || {};
       $('npTitle').textContent = np.title || 'Nothing playing';
-      $('npArtist').textContent = np.artist || (data.spotifyConnected ? 'Ready' : 'Connect Spotify in Settings');
+      $('npArtist').textContent = np.artist || (data.spotifyConnected ? 'Connected' : 'Connect Spotify in Settings');
       $('playBtn').textContent = np.isPlaying ? 'Pause' : 'Play';
       if (typeof np.volumePercent === 'number') $('vol').value = np.volumePercent;
+
+      // Devices dropdown
+      const devices = data.snapshot?.devices || [];
+      const activeId = data.snapshot?.activeDeviceId || '';
+      const sel = $('deviceSelect');
+      if (document.activeElement !== sel) {
+        if (devices.length === 0) {
+          sel.innerHTML = '<option value="">No Spotify devices</option>';
+        } else {
+          sel.innerHTML = devices.map((d) =>
+            `<option value="${escapeHTML(d.id)}"${d.id === activeId ? ' selected' : ''}>${escapeHTML(d.name)}${d.isActive ? ' (Active)' : ''}</option>`
+          ).join('');
+        }
+      }
 
       const items = data.snapshot?.queue?.items || [];
       $('qCount').textContent = items.length;
@@ -228,7 +253,9 @@
       $('permExplicit').checked = !!perms.blockExplicit;
       $('permVol').checked = !!perms.allowGuestVolume;
 
-      const members = data.snapshot?.members || [];
+      // Members is a JSON map keyed by memberId
+      const membersMap = data.snapshot?.members || {};
+      const members = Array.isArray(membersMap) ? membersMap : Object.values(membersMap);
       $('mCount').textContent = members.length;
       $('memberList').innerHTML = members.length === 0
         ? '<div class="row-sub">No guests connected</div>'
@@ -238,15 +265,11 @@
               <div class="row-title">${escapeHTML(m.displayName)} <span class="row-sub">(${escapeHTML(m.role)})</span></div>
             </div>
             ${m.role !== 'host' ? `
-              <button onclick="memberAct('${m.memberId}','${m.isMuted ? 'unmute' : 'mute'}')">${m.isMuted ? 'Unmute' : 'Mute'}</button>
-              <button class="danger" onclick="memberAct('${m.memberId}','kick')">Kick</button>
-              <button class="danger" onclick="memberAct('${m.memberId}','ban')">Ban</button>
+              <button onclick="memberAct('${escapeHTML(m.memberId)}','${m.isMuted ? 'unmute' : 'mute'}')">${m.isMuted ? 'Unmute' : 'Mute'}</button>
+              <button class="danger" onclick="memberAct('${escapeHTML(m.memberId)}','kick')">Kick</button>
+              <button class="danger" onclick="memberAct('${escapeHTML(m.memberId)}','ban')">Ban</button>
             ` : ''}
           </div>`).join('');
-    }
-
-    function escapeHTML(s) {
-      return String(s || '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
 
     window.memberAct = async (id, action) => {
@@ -270,6 +293,11 @@
     $('vol').onchange = (e) => {
       api('/_desktop/playback', { method: 'POST', body: JSON.stringify({ action: 'volume', value: Number(e.target.value) }) });
     };
+    $('deviceSelect').onchange = (e) => {
+      if (e.target.value) {
+        api('/_desktop/device', { method: 'POST', body: JSON.stringify({ deviceId: e.target.value }) }).then(refresh);
+      }
+    };
 
     const syncPerms = () => api('/_desktop/permissions', {
       method: 'PATCH',
@@ -282,12 +310,27 @@
     }).then(refresh);
     ['permQueue', 'permApprove', 'permExplicit', 'permVol'].forEach((id) => { $(id).onchange = syncPerms; });
 
+    $('loginWebviewBtn').onclick = async () => {
+      $('authStatus').textContent = 'Opening Spotify login...';
+      await api('/_desktop/auth/login-webview', { method: 'POST' });
+      $('authStatus').textContent = 'Sign in, then click Import Browser Cookies or paste sp_dc.';
+    };
+
+    $('importCookiesBtn').onclick = async () => {
+      $('authStatus').textContent = 'Importing from browser...';
+      const res = await api('/_desktop/auth/import', { method: 'POST' });
+      $('authStatus').textContent = res.ok ? `Connected (${res.count} cookies imported)` : (res.error || 'Import failed');
+      refresh();
+    };
+
     $('saveSpdcBtn').onclick = async () => {
       const val = $('spdcInput').value.trim();
       if (!val) return;
+      $('authStatus').textContent = 'Connecting...';
       const res = await api('/_desktop/auth/paste', { method: 'POST', body: JSON.stringify({ spDc: val }) });
-      $('authStatus').textContent = res.ok ? 'Saved to ~/.openjam/cookies.json' : (res.error || 'Failed');
+      $('authStatus').textContent = res.ok ? 'Connected to Spotify!' : (res.error || 'Failed');
       $('spdcInput').value = '';
+      refresh();
     };
 
     async function refreshLogs() {

@@ -174,7 +174,7 @@ func (m *Manager) spawnTunnel(ctx context.Context, timeout time.Duration) (strin
 	if cfgPath, err := m.quickConfigFile(); err == nil {
 		args = append(args, "--config", cfgPath)
 	}
-	args = append(args, "--no-autoupdate", "--protocol", "http2", "--url", localURL)
+	args = append(args, "--no-autoupdate", "--url", localURL)
 	cmd := exec.Command(binPath, args...)
 	hideSubprocessWindow(cmd)
 
@@ -218,7 +218,7 @@ func (m *Manager) spawnTunnel(ctx context.Context, timeout time.Duration) (strin
 				continue
 			}
 			recordLine(line)
-			if strings.Contains(line, "ERR ") || strings.Contains(line, "failed") || strings.Contains(line, "trycloudflare.com") {
+			if strings.Contains(line, "ERR ") || strings.Contains(line, "failed") || strings.Contains(line, "trycloudflare.com") || strings.Contains(line, "Registered tunnel connection") {
 				m.logger.Info("[cloudflared] " + line)
 			}
 			if match := tryCloudflareRe.FindString(line); match != "" {
@@ -269,11 +269,13 @@ func (m *Manager) spawnTunnel(ctx context.Context, timeout time.Duration) (strin
 		return "", fmt.Errorf("timed out waiting for cloudflared tunnel URL")
 	}
 
-	// Allow Cloudflare edge route propagation settle.
+	// Wait for cloudflared to establish an edge connection before asking the broker to probe /api/health.
 	select {
 	case <-connCh:
+		m.logger.Info("cloudflared edge connection registered; waiting for DNS propagation...")
 		time.Sleep(2 * time.Second)
-	case <-time.After(6 * time.Second):
+	case <-time.After(15 * time.Second):
+		m.logger.Warn("cloudflared did not report Registered tunnel connection within 15s; proceeding to broker verification")
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
@@ -366,8 +368,11 @@ func (m *Manager) postBrokerWithRetry(ctx context.Context, endpoint, bearer stri
 			}
 		}
 		if attempt < len(brokerRetryDelays) {
+			delay := brokerRetryDelays[attempt]
+			m.logger.Info("tunnel still propagating on Cloudflare edge; retrying broker registration",
+				"attempt", attempt+1, "maxAttempts", maxAttempts, "retryIn", delay.String(), "lastErr", lastErr)
 			select {
-			case <-time.After(brokerRetryDelays[attempt]):
+			case <-time.After(delay):
 			case <-ctx.Done():
 				return Registration{}, ctx.Err()
 			}

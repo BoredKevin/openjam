@@ -56,7 +56,7 @@ func printUsage() {
 	fmt.Println("  openjam                  Launch minimal tray-first GUI (falls back to CLI if headless)")
 	fmt.Println("  openjam start [flags]    Start host server in CLI mode")
 	fmt.Println("  openjam takeover [flags] Take over an active room using a handoff token")
-	fmt.Println("  openjam auth <paste|status>")
+	fmt.Println("  openjam auth <import|paste|status>")
 }
 
 func runStart(args []string) int {
@@ -93,6 +93,14 @@ func runStart(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if rt.Spotify != nil {
+		go func() {
+			if err := rt.Spotify.Start(ctx, rt.Opts.SpDC, rt.Opts.SpT); err != nil {
+				rt.Logger.Info("spotify not connected yet (run `openjam auth import` or `openjam auth paste`)", "err", err)
+			}
+		}()
+	}
 
 	if *noTunnel {
 		fmt.Println("\n=== OpenJam Host Ready (Local Mode) ===")
@@ -229,6 +237,24 @@ func runAuth(args []string) int {
 		} else {
 			fmt.Println("Spotify cookies: not configured (run `openjam auth paste`)")
 		}
+		return 0
+	}
+	if args[0] == "import" {
+		fs := flag.NewFlagSet("auth import", flag.ContinueOnError)
+		browser := fs.String("browser", "", "Browser name (chrome, edge, brave, firefox, safari)")
+		profile := fs.String("profile", "", "Browser profile name")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 1
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		n, err := app.ImportBrowserCookies(ctx, *browser, *profile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to import browser cookies: %v\n", err)
+			fmt.Fprintln(os.Stderr, "Tip: Sign into open.spotify.com in Chrome/Edge/Firefox first, or run `openjam auth paste`.")
+			return 1
+		}
+		fmt.Printf("Imported %d Spotify cookie(s) to %s\n", n, filepath.Join(core.DefaultConfigDir(), "cookies.json"))
 		return 0
 	}
 	if args[0] == "paste" {

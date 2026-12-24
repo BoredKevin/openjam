@@ -80,11 +80,30 @@ func runDesktopOrCLI() int {
 	}
 
 	var wailsApp *application.App
+	openLoginWebview := func() {
+		if wailsApp == nil {
+			return
+		}
+		if win, ok := wailsApp.Window.GetByName("spotify-login"); ok {
+			win.Show()
+			win.Focus()
+			return
+		}
+		wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
+			Name:             "spotify-login",
+			Title:            "Sign in to Spotify — OpenJam",
+			Width:            520,
+			Height:           720,
+			URL:              "https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F",
+			BackgroundColour: application.NewRGB(17, 18, 20),
+		})
+	}
+
 	mux := buildDesktopMux(rt, ds, startTunnel, func(url string) {
 		if wailsApp != nil {
 			_ = wailsApp.Browser.OpenURL(url)
 		}
-	})
+	}, openLoginWebview)
 
 	wailsApp = application.New(application.Options{
 		Name:        "OpenJam",
@@ -159,7 +178,7 @@ func runDesktopOrCLI() int {
 
 // buildDesktopMux serves gui/index.html and loopback-only /_desktop/* control routes
 // that are never exposed through the public cloudflared tunnel.
-func buildDesktopMux(rt *app.Runtime, ds *desktopState, retryTunnel func(), openURL func(string)) http.Handler {
+func buildDesktopMux(rt *app.Runtime, ds *desktopState, retryTunnel func(), openURL func(string), openLoginWebview func()) http.Handler {
 	mux := http.NewServeMux()
 
 	writeJSON := func(w http.ResponseWriter, status int, v any) {
@@ -306,6 +325,47 @@ func buildDesktopMux(rt *app.Runtime, ds *desktopState, retryTunnel func(), open
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+
+
+	mux.HandleFunc("POST /_desktop/device", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			DeviceID string `json:"deviceId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.DeviceID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "deviceId is required"})
+			return
+		}
+		if rt.Spotify != nil {
+			if err := rt.Spotify.SelectDevice(r.Context(), strings.TrimSpace(body.DeviceID)); err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+
+	mux.HandleFunc("POST /_desktop/auth/login-webview", func(w http.ResponseWriter, _ *http.Request) {
+		if openLoginWebview != nil {
+			openLoginWebview()
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+
+	mux.HandleFunc("POST /_desktop/auth/import", func(w http.ResponseWriter, r *http.Request) {
+		n, err := app.ImportBrowserCookies(r.Context(), "", "")
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if rt.Spotify != nil {
+			rt.Spotify.Stop()
+			if err := rt.Spotify.Start(context.Background(), "", ""); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("Imported %d cookie(s), but auth failed: %v", n, err)})
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": n})
 	})
 
 	return mux

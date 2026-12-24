@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -81,6 +82,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/search", s.handleSearch)
 	s.mux.HandleFunc("GET /api/queue", s.handleGetQueue)
 	s.mux.HandleFunc("POST /api/queue", s.handleAddQueue)
+	s.mux.HandleFunc("PATCH /api/queue/reorder", s.handleReorderQueue)
 	s.mux.HandleFunc("POST /api/queue/reorder", s.handleReorderQueue)
 	s.mux.HandleFunc("PATCH /api/queue/{id}", s.handleUpdateQueueItem)
 	s.mux.HandleFunc("POST /api/queue/{id}/approve", s.handleApproveQueueItem)
@@ -89,10 +91,13 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("POST /api/playback/vote-skip", s.handleVoteSkip)
 	s.mux.HandleFunc("POST /api/playback/action", s.handlePlaybackAction)
+	s.mux.HandleFunc("POST /api/playback/{action}", s.handlePlaybackAction)
 	s.mux.HandleFunc("GET /api/devices", s.handleGetDevices)
 	s.mux.HandleFunc("POST /api/devices/select", s.handleSelectDevice)
+	s.mux.HandleFunc("POST /api/devices/{id}", s.handleSelectDevice)
 
 	s.mux.HandleFunc("PATCH /api/permissions", s.handlePatchPermissions)
+	s.mux.HandleFunc("POST /api/members/{id}/{action}", s.handleManageMember)
 	s.mux.HandleFunc("POST /api/members/{id}", s.handleManageMember)
 	s.mux.HandleFunc("GET /api/bans", s.handleListBans)
 	s.mux.HandleFunc("DELETE /api/bans/{id}", s.handleDeleteBan)
@@ -290,9 +295,12 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 	member, token := s.state.JoinGuest(body.DisplayName, body.DeviceID, ip)
 	s.hub.Broadcast("members_updated", s.state.Snapshot(nil).Members)
 	s.writeJSON(w, http.StatusOK, map[string]any{
-		"member":   member,
-		"token":    token,
-		"snapshot": s.state.Snapshot(&member),
+		"memberId":    member.MemberID,
+		"role":        member.Role,
+		"avatarColor": member.AvatarColor,
+		"token":       token,
+		"member":      member,
+		"snapshot":    s.state.Snapshot(&member),
 	})
 }
 
@@ -329,9 +337,12 @@ func (s *Server) handleHostVerify(w http.ResponseWriter, r *http.Request) {
 	s.state.ClearPinFailures(ip)
 	s.hub.Broadcast("members_updated", s.state.Snapshot(nil).Members)
 	s.writeJSON(w, http.StatusOK, map[string]any{
-		"member":   member,
-		"token":    token,
-		"snapshot": s.state.Snapshot(&member),
+		"memberId":    member.MemberID,
+		"role":        member.Role,
+		"avatarColor": member.AvatarColor,
+		"token":       token,
+		"member":      member,
+		"snapshot":    s.state.Snapshot(&member),
 	})
 }
 
@@ -659,23 +670,43 @@ func (s *Server) handlePlaybackAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Action string `json:"action"`
-		Value  *int   `json:"value"`
+		Action        string `json:"action"`
+		Value         *int   `json:"value"`
+		PositionMs    *int   `json:"positionMs"`
+		VolumePercent *int   `json:"volumePercent"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && err != io.EOF {
 		s.writeError(w, http.StatusBadRequest, "Invalid JSON body")
 		return
 	}
-	if !s.enforce(w, actor, core.ActionPlaybackControl, core.AuthzOptions{PlaybackAction: body.Action}) {
+	action := strings.TrimSpace(r.PathValue("action"))
+	if action == "" {
+		action = strings.TrimSpace(body.Action)
+	}
+	if action == "prev" {
+		action = "previous"
+	}
+	val := body.Value
+	if val == nil && body.PositionMs != nil {
+		val = body.PositionMs
+	}
+	if val == nil && body.VolumePercent != nil {
+		val = body.VolumePercent
+	}
+	if !s.enforce(w, actor, core.ActionPlaybackControl, core.AuthzOptions{PlaybackAction: action}) {
 		return
 	}
 	if s.spotify != nil {
-		if err := s.spotify.PlaybackAction(r.Context(), body.Action, body.Value); err != nil {
+		if err := s.spotify.PlaybackAction(r.Context(), action, val); err != nil {
 			s.writeError(w, http.StatusBadGateway, err.Error())
 			return
 		}
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "nowPlaying": s.state.NowPlaying()})
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"serverTimeMs": time.Now().UnixMilli(),
+		"nowPlaying":   s.state.NowPlaying(),
+	})
 }
 
 func (s *Server) handleGetDevices(w http.ResponseWriter, r *http.Request) {
@@ -698,20 +729,34 @@ func (s *Server) handleSelectDevice(w http.ResponseWriter, r *http.Request) {
 	if !s.enforce(w, actor, core.ActionDeviceSelect, core.AuthzOptions{}) {
 		return
 	}
-	var body struct {
-		DeviceID string `json:"deviceId"`
+	deviceID := strings.TrimSpace(r.PathValue("id"))
+	if deviceID == "" {
+		var body struct {
+			DeviceID string `json:"deviceId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && err != io.EOF {
+			s.writeError(w, http.StatusBadRequest, "Invalid JSON body")
+			return
+		}
+		deviceID = strings.TrimSpace(body.DeviceID)
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.DeviceID == "" {
+	if deviceID == "" {
 		s.writeError(w, http.StatusBadRequest, "deviceId is required")
 		return
 	}
 	if s.spotify != nil {
-		if err := s.spotify.SelectDevice(r.Context(), body.DeviceID); err != nil {
+		if err := s.spotify.SelectDevice(r.Context(), deviceID); err != nil {
 			s.writeError(w, http.StatusBadGateway, err.Error())
 			return
 		}
 	}
-	s.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	devs, activeID, activeName := s.state.Devices()
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"activeDeviceId":   nullIfEmpty(activeID),
+		"activeDeviceName": nullIfEmpty(activeName),
+		"devices":          devs,
+	})
 }
 
 func (s *Server) handlePatchPermissions(w http.ResponseWriter, r *http.Request) {
@@ -794,12 +839,16 @@ func (s *Server) handleManageMember(w http.ResponseWriter, r *http.Request) {
 		Reason string `json:"reason"`
 		BanIP  bool   `json:"banIp"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && err != io.EOF {
 		s.writeError(w, http.StatusBadRequest, "Invalid JSON body")
 		return
 	}
+	action := strings.TrimSpace(r.PathValue("action"))
+	if action == "" {
+		action = strings.TrimSpace(body.Action)
+	}
 
-	switch body.Action {
+	switch action {
 	case "promote":
 		if !s.enforce(w, actor, core.ActionMemberPromote, core.AuthzOptions{TargetMember: targetPtr}) {
 			return
@@ -847,8 +896,13 @@ func (s *Server) handleManageMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.hub.Broadcast("members_updated", s.state.Snapshot(nil).Members)
-	s.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	members := s.state.Snapshot(nil).Members
+	s.hub.Broadcast("members_updated", members)
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"members": members,
+		"bans":    s.state.BansList(),
+	})
 }
 
 func (s *Server) handleListBans(w http.ResponseWriter, r *http.Request) {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/BoredKevin/openjam/internal/atomicfile"
+	"github.com/BoredKevin/openjam/internal/cookies"
 	"github.com/BoredKevin/openjam/internal/core"
 	"github.com/BoredKevin/openjam/internal/logbuf"
 	"github.com/BoredKevin/openjam/internal/lyrics"
@@ -220,4 +221,26 @@ func (r *Runtime) Stop() {
 		_ = httpSrv.Shutdown(ctx)
 		cancel()
 	}
+}
+
+// ImportBrowserCookies extracts Spotify cookies from installed desktop browsers via sweetcookie
+// and saves them atomically to ~/.openjam/cookies.json.
+func ImportBrowserCookies(ctx context.Context, browser, profile string) (int, error) {
+	src := cookies.BrowserSource{
+		Browser: browser,
+		Profile: profile,
+		Domain:  "open.spotify.com",
+	}
+	list, err := src.Cookies(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if len(list) == 0 {
+		return 0, cookies.ErrNoCookies
+	}
+	path := filepath.Join(core.DefaultConfigDir(), "cookies.json")
+	if err := cookies.Write(path, list); err != nil {
+		return 0, err
+	}
+	return len(list), nil
 }
