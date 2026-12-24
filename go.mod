@@ -34,4 +34,4 @@ require (
 	modernc.org/sqlite v1.64.0 // indirect
 )
 
-replace github.com/steipete/spogo => ../spogo
+replace github.com/steipete/spogo => github.com/BoredKevin/spogo v0.0.0-20261224063146-1ec985f6aafe
